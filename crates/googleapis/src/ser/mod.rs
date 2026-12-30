@@ -41,6 +41,8 @@ use crate::{
     vector_ext::{VECTOR_MAP_TYPE_KEY, VECTOR_MAP_TYPE_SENTINEL, VECTOR_MAP_VALUE_KEY},
 };
 
+mod commit;
+
 pub(crate) fn deserialize_null_default<'de, D, T>(d: D) -> Result<T, D::Error>
 where
     D: Deserializer<'de>,
