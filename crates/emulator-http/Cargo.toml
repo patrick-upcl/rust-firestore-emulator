@@ -16,12 +16,15 @@ ui = []
 [dependencies]
 axum = { workspace = true }
 emulator-database = { workspace = true }
+emulator-grpc = { workspace = true }
 emulator-tracing = { workspace = true }
+futures-util = { workspace = true }
 googleapis = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
-tokio = { workspace = true, features = ["rt"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tokio-stream = { workspace = true, features = ["sync"] }
+tonic = { workspace = true }
 tower-http = { workspace = true, features = ["cors", "set-header", "trace"] }
 tracing = { workspace = true }
 

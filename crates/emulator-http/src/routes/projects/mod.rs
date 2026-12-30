@@ -74,7 +74,7 @@ pub(crate) fn router() -> Router<&'static FirestoreProject> {
 /// Browsers may call the Firestore API from any origin, as on Cloud Firestore. The client SDK sends
 /// its requests with credentials, for which browsers accept no `*`. The `/emulator/v1` control
 /// plane has no CORS on purpose.
-fn cors() -> CorsLayer {
+pub(super) fn cors() -> CorsLayer {
     CorsLayer::new()
         .allow_origin(AllowOrigin::mirror_request())
         .allow_credentials(true)

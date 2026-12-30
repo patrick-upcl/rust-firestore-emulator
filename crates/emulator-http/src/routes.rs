@@ -26,6 +26,7 @@ use crate::{
 mod emulator;
 mod logging;
 mod projects;
+mod webchannel;
 
 #[cfg(feature = "ui")]
 mod generated_ui {
@@ -50,6 +51,7 @@ impl RouterBuilder {
             router: Router::new()
                 .nest("/emulator/v1", emulator::router())
                 .nest("/v1/projects", projects::router())
+                .nest(webchannel::PREFIX, webchannel::router())
                 .with_state(project),
             has_dynamic_tracing: false,
             grpc_rpc_snapshot: GrpcRpcSnapshotProvider::default(),

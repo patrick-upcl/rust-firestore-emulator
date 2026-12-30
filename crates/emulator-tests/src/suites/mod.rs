@@ -14,4 +14,5 @@ mod transactions_mvcc;
 mod transforms_preconditions;
 mod usage_summary;
 mod vector_search;
+mod webchannel;
 mod write_stream;
