@@ -4,17 +4,10 @@ use emulator_database::{
     FirestoreProject,
     read_consistency::ReadConsistency,
     reference::{DocumentRef, RootRef},
+    rules::fields,
 };
-use emulator_rules::{Path, Value};
 use emulator_storage::{Firestore, FirestoreResult};
-use googleapis::{
-    FieldMap,
-    google::{
-        firestore::v1::{self, value::ValueType},
-        protobuf::Timestamp,
-    },
-};
-use time::OffsetDateTime;
+use googleapis::google::protobuf::Timestamp;
 
 /// Lets Storage rules read the documents of the Firestore emulator in this process.
 pub(crate) struct ProjectDocuments(pub(crate) &'static FirestoreProject);
@@ -64,58 +57,8 @@ impl ProjectDocuments {
         document
             .map(|document| fields(&document.fields))
             .transpose()
+            .map_err(|err| err.to_string())
     }
-}
-
-fn fields(fields: &FieldMap) -> Result<Value, String> {
-    let entries: Result<Vec<_>, String> = fields
-        .iter()
-        .map(|(name, field)| Ok((name.to_string(), value(field)?)))
-        .collect();
-    entries.map(Value::map)
-}
-
-fn value(value: &v1::Value) -> Result<Value, String> {
-    let list = |items: &[v1::Value]| -> Result<_, String> {
-        let items: Result<Vec<_>, _> = items.iter().map(self::value).collect();
-        items.map(Value::list)
-    };
-    Ok(match &value.value_type {
-        None | Some(ValueType::NullValue(_)) => Value::Null,
-        Some(ValueType::BooleanValue(value)) => Value::Bool(*value),
-        Some(ValueType::IntegerValue(value)) => Value::Int(*value),
-        Some(ValueType::DoubleValue(value)) => Value::Float(*value),
-        Some(ValueType::TimestampValue(value)) => {
-            Value::Timestamp(OffsetDateTime::try_from(*value).map_err(|err| err.to_string())?)
-        }
-        Some(ValueType::StringValue(value)) => value.as_str().into(),
-        Some(ValueType::BytesValue(value)) => Value::Bytes(value.as_ref().into()),
-        Some(ValueType::ReferenceValue(name)) => {
-            // Paths in rules start at `databases`.
-            Value::Path(Path::new(name.split('/').skip(2)))
-        }
-        Some(ValueType::GeoPointValue(value)) => Value::LatLng {
-            latitude:  value.latitude,
-            longitude: value.longitude,
-        },
-        Some(ValueType::ArrayValue(array)) => list(&array.values)?,
-        Some(ValueType::MapValue(map)) => match (map.as_fields(), map.as_vector_arc()) {
-            (Some(map), _) => fields(map)?,
-            (None, vector) => Value::map([
-                ("__type__", "__vector__".into()),
-                (
-                    "value",
-                    Value::list(vector.into_iter().flat_map(|v| v.iter().map(|&n| n.into()))),
-                ),
-            ]),
-        },
-        Some(
-            ValueType::FieldReferenceValue(_)
-            | ValueType::VariableReferenceValue(_)
-            | ValueType::FunctionValue(_)
-            | ValueType::PipelineValue(_),
-        ) => return Err("the document holds a value that cannot be stored.".to_owned()),
-    })
 }
 
 #[cfg(test)]

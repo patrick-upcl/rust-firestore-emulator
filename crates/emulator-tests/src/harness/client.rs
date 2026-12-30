@@ -34,7 +34,10 @@ use serde_json::json;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Status, codec::CompressionEncoding};
-use tower::{ServiceExt, util::BoxCloneService};
+use tower::{
+    ServiceExt,
+    util::{BoxCloneService, MapRequestLayer},
+};
 
 use super::{
     builders::{
@@ -78,6 +81,37 @@ impl TestDb {
             grpc,
             http,
         }
+    }
+
+    /// The same project, for a client that sends this `Authorization` with every request.
+    pub(crate) fn with_authorization(&self, authorization: Option<&str>) -> Self {
+        let value = authorization.map(|value| value.parse().expect("valid header value"));
+        let add = move |mut headers: HeaderMap| {
+            if let Some(value) = value.clone() {
+                // The layer that was added last runs first.
+                headers.entry(http::header::AUTHORIZATION).or_insert(value);
+            }
+            headers
+        };
+        let mut db = self.clone();
+        let add_http = add.clone();
+        db.http = db
+            .http
+            .layer(MapRequestLayer::new(move |mut req: Request<Body>| {
+                *req.headers_mut() = add_http(std::mem::take(req.headers_mut()));
+                req
+            }));
+        let service = emulator_grpc::service(self.project).map_request(
+            move |mut req: Request<tonic::body::Body>| {
+                *req.headers_mut() = add(std::mem::take(req.headers_mut()));
+                req
+            },
+        );
+        db.grpc = FirestoreClient::with_origin(
+            BoxCloneService::new(service),
+            Uri::from_static("http://localhost"),
+        );
+        db
     }
 
     pub(crate) fn project(&self) -> &'static FirestoreProject {

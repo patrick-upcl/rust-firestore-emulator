@@ -1,11 +1,15 @@
-use axum::{Json, extract::State, http::Uri};
+use axum::{
+    Json,
+    extract::State,
+    http::{HeaderMap, Uri},
+};
 use emulator_database::{
     DatabaseConcurrencyMode, DatabaseEdition, DatabaseSettings, FirestoreDatabase,
     FirestoreProject, reference::RootRef,
 };
 use serde::{Deserialize, Serialize};
 
-use super::{parse_query_pairs, parse_raw_root_ref};
+use super::{caller, parse_query_pairs, parse_raw_root_ref};
 use crate::error::{ApiJson, RestError, Result};
 
 #[derive(Serialize)]
@@ -51,9 +55,11 @@ pub(super) struct PatchDatabase {
 pub(super) async fn get_database(
     State(project): State<&'static FirestoreProject>,
     uri: Uri,
+    headers: HeaderMap,
 ) -> Result<Json<DatabaseMetadata>> {
     let name = parse_raw_root_ref(uri.path())?;
 
+    project.require_owner(&caller(&headers), &name, "the database settings")?;
     let db = project.database(&name).await;
     Ok(Json(DatabaseMetadata::new(&name, db.settings())))
 }
@@ -61,9 +67,11 @@ pub(super) async fn get_database(
 pub(super) async fn patch_database(
     State(project): State<&'static FirestoreProject>,
     uri: Uri,
+    headers: HeaderMap,
     ApiJson(payload): ApiJson<PatchDatabase>,
 ) -> Result<Json<DatabaseMetadata>> {
     let name = parse_raw_root_ref(uri.path())?;
+    project.require_owner(&caller(&headers), &name, "the database settings")?;
     let update_mask = parse_patch_database_mask(uri.query())?;
 
     if update_mask.is_none() {

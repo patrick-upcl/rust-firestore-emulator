@@ -32,7 +32,7 @@ fn request(target_change: listen_request::TargetChange) -> ListenRequest {
     }
 }
 
-fn add(target_id: i32, target_type: target::TargetType) -> ListenRequest {
+pub(super) fn add(target_id: i32, target_type: target::TargetType) -> ListenRequest {
     request(listen_request::TargetChange::AddTarget(Target {
         target_id,
         target_type: Some(target_type),
@@ -40,13 +40,13 @@ fn add(target_id: i32, target_type: target::TargetType) -> ListenRequest {
     }))
 }
 
-fn doc(rel_doc: &str) -> target::TargetType {
+pub(super) fn doc(rel_doc: &str) -> target::TargetType {
     target::TargetType::Documents(DocumentsTarget {
         documents: vec![doc_path(rel_doc)],
     })
 }
 
-fn query(spec: QuerySpec) -> target::TargetType {
+pub(super) fn query(spec: QuerySpec) -> target::TargetType {
     let (_, structured_query) = spec.into_parts();
     target::TargetType::Query(QueryTarget {
         parent:     DOCUMENTS_ROOT.to_string(),
@@ -69,14 +69,14 @@ fn with_resume(mut req: ListenRequest, resume_type: ResumeType) -> ListenRequest
     req
 }
 
-async fn next_frame(handle: &mut ListenHandle) -> Result<ListenResponse, Status> {
+pub(super) async fn next_frame(handle: &mut ListenHandle) -> Result<ListenResponse, Status> {
     tokio::time::timeout(Duration::from_secs(5), handle.next_raw())
         .await
         .expect("timed out waiting for a frame")
         .expect("stream ended")
 }
 
-fn show(frame: &ListenResponse) -> String {
+pub(super) fn show(frame: &ListenResponse) -> String {
     fn ids(ids: &[i32]) -> String {
         ids.iter().map(|id| format!(" {id}")).collect()
     }

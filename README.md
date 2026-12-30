@@ -19,7 +19,7 @@ Because the implementation is driven by consumed features, several advanced or o
 - **Enterprise Edition pipelines (partial support)**: 8 pipeline stages remain unimplemented (`collectionGroup`, `database`, `documents`, `createFrom`, `replaceWith`, `sample`, `union`, `unnest`), along with ~70% of scalar/logic/search expressions, 6 of 12 aggregate accumulators (`countIf`, `countDistinct`, `first`, `last`, `arrayAgg`, `arrayAggDistinct`), `VariableReferenceValue`/`PipelineValue`, and `auto_commit_transaction`.
 - **REST API Phase-2 endpoints (`501 UNIMPLEMENTED`)**: 5 custom verbs (`:batchWrite`, `:beginTransaction`, `:rollback`, `:executePipeline`, `:partitionQuery`), transactional `GET`/`:runQuery`/`:runAggregationQuery`, `:batchGet` with `newTransaction`, REST `findNearest`, REST `:listCollectionIds` with `readTime`, and Admin API `firestoreDataAccessMode`/`mongodbCompatibleDataAccessMode`/`realtimeUpdatesMode` fields.
 - **Firebase client SDK (`firebase/firestore`)**: Documents, batches, transactions, queries, aggregations, and listeners work from Node.js (gRPC) and browsers (WebChannel and REST). Not supported: pipelines over REST (`:executePipeline`), resuming a `Write` stream (`stream_id`), and in `Listen` the `once` option, a server-assigned `target_id`, and more than one document per `DocumentsTarget`.
-- **Non-goals / out-of-scope Cloud features**: No Firestore Security Rules (Cloud Storage rules are supported) or Authentication emulation, no automatic background on-disk persistence (state transfer uses explicit HTTP/UI/CLI `--import` `.fsemu` snapshots), and no Standard Edition composite index enforcement.
+- **Non-goals / out-of-scope Cloud features**: No Authentication emulation, no automatic background on-disk persistence (state transfer uses explicit HTTP/UI/CLI `--import` `.fsemu` snapshots), and no Standard Edition composite index enforcement.
 - **Other unimplemented gRPC / database options**: `Maximum` and `Minimum` field transforms (and standalone `Write.operation = Transform`), `PartitionQuery`, `explain_options`, `request_options`, `TransactionOptions.read_write.concurrency_mode`, and `ListDocuments` with `show_missing` when `collection_id` is empty.
 
 ### Usage & Development Workflow
@@ -106,10 +106,35 @@ curl -fsSL "http://127.0.0.1:8080/emulator/v1/usage-summary?database=projects/de
 | `--long-contention-timeout` | `FIRESTORE_EMULATOR_LONG_CONTENTION_TIMEOUT` | Use Cloud-like lock contention timeouts (`15s` write / `16s` read) instead of fast test defaults (`2s` write / `5s` read). |
 | `--default-enterprise` | `FIRESTORE_EMULATOR_DEFAULT_ENTERPRISE` | Default newly created databases (after startup) to Enterprise Edition (optimistic concurrency) instead of Standard Edition (pessimistic concurrency). |
 | `--import <PATH>` | `FIRESTORE_EMULATOR_IMPORT` | Preload a native `.fsemu` binary snapshot before binding the listening TCP socket (retaining each database's snapshot edition and concurrency settings; invalid files or directories fail fast with a non-zero exit). |
+| `--rules <PATH>` | `FIRESTORE_EMULATOR_RULES` | Firestore [Security Rules](#security-rules) for every project that has no rules of its own. A file that cannot be read or does not compile stops the start with a non-zero exit. |
 | `--transaction-idle-timeout-ms <MS>` | `FIRESTORE_EMULATOR_TRANSACTION_IDLE_TIMEOUT_MS` | Optional positive override (ms) for active transaction idle timeout (defaults to `60s` unused / `120s` used minimum). |
 | `--transaction-max-lifetime-ms <MS>` | `FIRESTORE_EMULATOR_TRANSACTION_MAX_LIFETIME_MS` | Optional positive override (ms) for active transaction maximum lifetime (defaults to `270s`). |
 
 Additional runtime environment variables: `RUST_LOG` controls tracing verbosity (e.g. `RUST_LOG=info`), and in debug builds with the `ui` feature enabled, `FIRESTORE_EMULATOR_UI_DIR` overrides the on-disk `ui/` asset directory.
+
+#### Security Rules
+
+Without rules, everyone has full access. Rules are loaded with `--rules`, or per project with `@firebase/rules-unit-testing` or:
+
+```shell
+jq -n --rawfile rules firestore.rules '{rules: {files: [{content: $rules}]}}' |
+  curl -X PUT --data-binary @- "http://127.0.0.1:8080/emulator/v1/projects/<project>:securityRules"
+```
+
+They stay until they are replaced or the emulator stops, also when databases are cleared. Then the `Authorization` header or metadata decides:
+
+| `Authorization` | Caller |
+| :--- | :--- |
+| `Bearer owner` | Full access. Server SDKs send this to an emulator. |
+| `Bearer <ID token>` | `request.auth` in rules. Signature and expiry are not checked. |
+| none | Signed out: `request.auth` is `null` |
+| anything else | `UNAUTHENTICATED` |
+
+- Queries are judged by what their filters prove, not by the documents they find. `!=`, `not-in` and filters on the document id prove nothing.
+- Clients cannot use pipelines, `ListCollectionIds`, transaction ids, or the settings of a database. The client SDKs do not need them for reads and writes; their transactions check preconditions.
+- `/emulator/v1` needs no credentials, because test tools send none.
+
+Cloud Storage has [rules of its own](./crates/emulator-storage/README.md).
 
 #### Building and Testing
 

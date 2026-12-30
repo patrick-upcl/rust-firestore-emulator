@@ -13,6 +13,7 @@ mod database;
 mod error;
 mod listener;
 mod project;
+pub mod rules;
 pub mod snapshot;
 pub mod telemetry;
 pub mod usage_summary;

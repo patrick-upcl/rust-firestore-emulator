@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use emulator_database::{FirestoreProject, reference::RootRef};
+use emulator_database::{FirestoreProject, reference::RootRef, rules::Caller};
 use futures_util::{
     TryStreamExt,
     stream::{Stream, try_unfold},
@@ -9,10 +9,13 @@ use googleapis::google::firestore::v1::{WriteRequest, WriteResponse};
 use tonic::{Request, Result, Status};
 use tracing::{Level, instrument};
 
+use crate::caller;
+
 static NEXT_STREAM_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Progress of one `Write` stream.
 struct Session {
+    caller:    Caller,
     root:      RootRef,
     /// Number of responses sent so far, used as the stream token.
     /// shortcut: tokens the client sends back are not checked, needed once streams can be resumed.
@@ -33,22 +36,27 @@ pub fn write_stream<S>(
 where
     S: Stream<Item = Result<WriteRequest>> + Send + Unpin + 'static,
 {
+    let caller = caller(request.metadata());
     try_unfold(
-        (request.into_inner(), None::<Session>),
+        (request.into_inner(), Err::<Session, _>(caller)),
         move |(mut requests, session)| async move {
             let Some(request) = requests.try_next().await? else {
                 return Ok(None);
             };
             let (response, session) = match session {
-                None => open(request)?,
-                Some(session) => apply(project, session, request).await?,
+                Err(caller) => open(project, caller, request)?,
+                Ok(session) => apply(project, session, request).await?,
             };
-            Ok(Some((response, (requests, Some(session)))))
+            Ok(Some((response, (requests, Ok(session)))))
         },
     )
 }
 
-fn open(request: WriteRequest) -> Result<(WriteResponse, Session)> {
+fn open(
+    project: &'static FirestoreProject,
+    caller: Caller,
+    request: WriteRequest,
+) -> Result<(WriteResponse, Session)> {
     let WriteRequest {
         database,
         stream_id,
@@ -68,8 +76,11 @@ fn open(request: WriteRequest) -> Result<(WriteResponse, Session)> {
         ));
     }
 
+    let root = database.parse()?;
+    project.check_credentials(&caller, &root)?;
     let session = Session {
-        root:      database.parse()?,
+        caller,
+        root,
         responses: 1,
     };
     let response = WriteResponse {
@@ -92,7 +103,7 @@ async fn apply(
 
     // Looked up again for every request: clearing or importing replaces the database, while clients
     // keep their stream open.
-    let database = project.database(&session.root).await;
+    let database = project.access(&session.caller, &session.root).await?;
     let (commit_time, write_results) = database.commit(request.writes, None).await?;
 
     session.responses += 1;

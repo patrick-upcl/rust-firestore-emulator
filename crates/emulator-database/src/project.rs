@@ -25,6 +25,7 @@ use crate::{
     event::ProjectEvent,
     listener::Listener,
     reference::RootRef,
+    rules::{Caller, LoadedRules},
     snapshot::{
         ExportSnapshotPlan, ExportTarget, ImportSummary, ImportedDatabase, SnapshotError,
         codec::SnapshotDecoder,
@@ -77,6 +78,7 @@ pub struct FirestoreProject {
     events: broadcast::Sender<ProjectEvent>,
     contention: ContentionBroadcaster,
     import_lock: Mutex<()>,
+    pub(crate) rules: std::sync::RwLock<LoadedRules>,
     next_import_id: AtomicU64,
     #[cfg(test)]
     usage_summary_doc_hook: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -121,6 +123,7 @@ impl FirestoreProject {
             events: broadcast::channel(MAX_PROJECT_EVENT_BACKLOG).0,
             contention: ContentionBroadcaster::new(),
             import_lock: Mutex::new(()),
+            rules: Default::default(),
             next_import_id: AtomicU64::new(1),
             #[cfg(test)]
             usage_summary_doc_hook: std::sync::Mutex::new(None),
@@ -366,9 +369,10 @@ impl FirestoreProject {
 
     pub fn listen(
         &'static self,
+        caller: Caller,
         request_stream: impl Stream<Item = ListenRequest> + Send + Unpin + 'static,
     ) -> impl Stream<Item = Result<ListenResponse>> {
-        Listener::start(self, request_stream)
+        Listener::start(self, caller, request_stream)
     }
 
     pub async fn prepare_export(

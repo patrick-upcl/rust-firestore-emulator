@@ -24,7 +24,7 @@ use emulator_database::{
     snapshot::{ImportSummary, SnapshotError},
 };
 use googleapis::google::protobuf::Timestamp;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio_stream::{
     Stream, StreamExt,
@@ -32,7 +32,7 @@ use tokio_stream::{
 };
 
 use crate::{
-    error::{RestError, Result, method_not_allowed_fallback},
+    error::{RestBytes, RestError, Result, method_not_allowed_fallback},
     telemetry::{
         CumulativeUsageSummary, GrpcRpcSnapshotProvider, RpcMetricsSnapshot, UsageSummaryMetadata,
         UsageSummaryResponse,
@@ -96,7 +96,9 @@ pub(crate) fn router() -> Router<&'static FirestoreProject> {
         )
         .route(
             "/{*ref}",
-            delete(delete_by_ref).fallback(unmatched_emulator_route),
+            delete(delete_by_ref)
+                .put(put_by_ref)
+                .fallback(unmatched_emulator_route),
         )
         .fallback(unmatched_emulator_route)
 }
@@ -584,6 +586,51 @@ async fn delete_by_ref(
         }
     }
     Ok(Json(json!({})))
+}
+
+/// The body of `PUT /emulator/v1/projects/{project}:securityRules`.
+#[derive(Debug, Deserialize)]
+struct SetRules {
+    rules: RulesFiles,
+}
+
+#[derive(Debug, Deserialize)]
+struct RulesFiles {
+    files: Vec<RulesFile>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RulesFile {
+    content: String,
+}
+
+/// Loads Security Rules, the only thing that can be `PUT`.
+async fn put_by_ref(
+    State(project): State<&'static FirestoreProject>,
+    method: Method,
+    uri: Uri,
+    RestBytes(body): RestBytes,
+) -> Result<Response> {
+    let path = uri.path().strip_prefix("/projects/");
+    let Some(project_id) = path
+        .and_then(|path| path.strip_suffix(":securityRules"))
+        .filter(|id| !id.is_empty() && !id.contains('/'))
+    else {
+        return Ok(unmatched_emulator_route(method, uri).await);
+    };
+    let project_id = super::projects::decode_raw_path_segments(project_id)?;
+    // The SDK declares its JSON as `text/plain`.
+    let SetRules { rules } = serde_json::from_slice(&body)
+        .map_err(|err| RestError::bad_request(format!("Invalid JSON payload: {err}")))?;
+    let [RulesFile { content }] = &rules.files[..] else {
+        return Err(RestError::bad_request(
+            "'rules.files' must have exactly one file",
+        ));
+    };
+    project
+        .load_rules(&project_id, content)
+        .map_err(|err| RestError::bad_request(format!("Error compiling rules:\n{err}")))?;
+    Ok(Json(json!({})).into_response())
 }
 
 async fn unmatched_emulator_route(method: Method, uri: Uri) -> Response {

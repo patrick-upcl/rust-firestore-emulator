@@ -8,6 +8,7 @@ mod listeners;
 mod pipelines;
 mod properties;
 mod rest_batch_get_commit;
+mod security_rules;
 mod snapshot;
 mod structured_query;
 mod transactions_mvcc;

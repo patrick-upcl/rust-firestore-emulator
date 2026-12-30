@@ -31,16 +31,20 @@ use tracing::{Level, debug, error, instrument, warn};
 use crate::{
     DatabaseEdition, FirestoreDatabase, FirestoreProject, GenericDatabaseError,
     database::{read_consistency::ReadConsistency, reference::Ref},
+    document::StoredDocumentVersion,
     error::Result,
     event::DatabaseEvent,
     query::{Query, QueryMatch},
     reference::{DocumentRef, RootRef},
-    required_option, unimplemented, unimplemented_bool, unimplemented_option,
+    required_option,
+    rules::{Caller, Guard, LookupBudget},
+    unimplemented, unimplemented_bool, unimplemented_option,
 };
 
 /// The Node.js server SDK opens one stream per listener, always with this target id. It gets an
 /// error of that target as the status of the stream, which keeps the gRPC code; every other target
-/// gets `TargetChange(REMOVE)`, so that its neighbours on the stream live on.
+/// gets `TargetChange(REMOVE)`, so that its neighbours on the stream live on. So does a target that
+/// rules refuse, because they do not apply to server SDKs.
 const SERVER_SDK_TARGET_ID: i32 = 1;
 /// Bounds the memory of a stream whose client only ever adds targets.
 const MAX_TARGETS_PER_STREAM: usize = 10_000;
@@ -215,6 +219,7 @@ pub(crate) struct Listener {
     /// For debug purposes.
     id: usize,
     project: &'static FirestoreProject,
+    caller: Caller,
     /// Subscribed while there are targets; all targets of a stream listen to the same database.
     database_events: DatabaseEvents,
     /// Taken from `database_events` by [`Listener::catch_up`], but not processed yet.
@@ -245,11 +250,13 @@ impl Listener {
     fn new(
         id: usize,
         project: &'static FirestoreProject,
+        caller: Caller,
         sender: mpsc::Sender<Result<ListenResponse>>,
     ) -> Self {
         Self {
             id,
             project,
+            caller,
             database_events: Default::default(),
             deferred_event: None,
             sender,
@@ -261,13 +268,14 @@ impl Listener {
 
     pub(crate) fn start(
         project: &'static FirestoreProject,
+        caller: Caller,
         request_stream: impl tokio_stream::Stream<Item = ListenRequest> + Send + Unpin + 'static,
     ) -> ReceiverStream<Result<ListenResponse>> {
         static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
 
         let (sender, rx) = mpsc::channel(16);
         let id = NEXT_ID.fetch_add(1, atomic::Ordering::Relaxed);
-        let listener = Self::new(id, project, sender);
+        let listener = Self::new(id, project, caller, sender);
 
         tokio::spawn(listener.go(request_stream));
 
@@ -361,6 +369,9 @@ impl Listener {
             )));
         }
 
+        // The rules at this moment stay in force for the target.
+        let guard = self.project.guard(&self.caller, &db_name)?;
+
         match target_change {
             listen_request::TargetChange::AddTarget(target) => {
                 let target_id = target.target_id;
@@ -374,7 +385,7 @@ impl Listener {
                     )));
                 }
                 let database = self.project.database(&db_name).await;
-                match parse_target(&database, target) {
+                match parse_target(&database, target, guard) {
                     Ok((target, resume_type)) => {
                         self.add_target(database, target_id, target, resume_type)
                             .await
@@ -567,7 +578,9 @@ impl Listener {
     /// was replaced too often the stream ends, clients then connect again.
     async fn fail_target(&mut self, target_id: i32, cause: GenericDatabaseError) -> Result<()> {
         self.forget_target(target_id);
-        let from_server_sdk = target_id == SERVER_SDK_TARGET_ID && self.targets.is_empty();
+        let from_server_sdk = target_id == SERVER_SDK_TARGET_ID
+            && self.targets.is_empty()
+            && !matches!(cause, GenericDatabaseError::PermissionDenied(_));
         if from_server_sdk || matches!(cause, GenericDatabaseError::Aborted(_)) {
             return Err(cause);
         }
@@ -774,6 +787,7 @@ fn required_edition(targets: &BTreeMap<i32, ListenerTarget>) -> Option<DatabaseE
 fn parse_target(
     database: &FirestoreDatabase,
     target: Target,
+    guard: Option<Guard>,
 ) -> Result<(ListenerTarget, Option<target::ResumeType>)> {
     let Target {
         target_id: _,
@@ -804,7 +818,10 @@ fn parse_target(
                 database.enterprise_edition(),
             )?;
             debug!(?query);
-            ListenerTarget::QueryTarget(QueryTarget::new(query))
+            ListenerTarget::QueryTarget(QueryTarget {
+                guard,
+                ..QueryTarget::new(query)
+            })
         }
         target::TargetType::Documents(target::DocumentsTarget { documents }) => {
             let Ok(document) = documents.into_iter().exactly_one() else {
@@ -817,24 +834,25 @@ fn parse_target(
                     database.name
                 )));
             }
-            ListenerTarget::DocumentTarget(DocumentTarget {
+            let target = DocumentTarget {
                 name,
                 last_read_time: Default::default(),
-            })
+            };
+            ListenerTarget::DocumentTarget(target, guard)
         }
     };
     Ok((target, resume_type))
 }
 
 enum ListenerTarget {
-    DocumentTarget(DocumentTarget),
+    DocumentTarget(DocumentTarget, Option<Guard>),
     QueryTarget(QueryTarget),
 }
 
 impl ListenerTarget {
     fn required_edition(&self) -> Option<DatabaseEdition> {
         match self {
-            ListenerTarget::DocumentTarget(_) => None,
+            ListenerTarget::DocumentTarget(..) => None,
             ListenerTarget::QueryTarget(target) => Some(DatabaseEdition::from_enterprise(
                 target.query.enterprise_edition(),
             )),
@@ -848,9 +866,16 @@ impl ListenerTarget {
         database: &FirestoreDatabase,
         resume_time: Option<Timestamp>,
     ) -> Result<(Timestamp, Vec<ResponseType>)> {
+        if let ListenerTarget::QueryTarget(target) = self
+            && let Some(guard) = &target.guard
+        {
+            guard.check_query(database, &target.query).await?;
+        }
         match (self, resume_time) {
-            (ListenerTarget::DocumentTarget(target), _) => {
-                target.start(target_id, database, resume_time).await
+            (ListenerTarget::DocumentTarget(target, guard), _) => {
+                target
+                    .start(target_id, database, guard.as_ref(), resume_time)
+                    .await
             }
             (ListenerTarget::QueryTarget(target), None) => {
                 target.reset(target_id, database, Timestamp::now()).await
@@ -869,8 +894,11 @@ impl ListenerTarget {
         requery_time: Timestamp,
     ) -> Result<(Timestamp, Vec<ResponseType>)> {
         match self {
-            ListenerTarget::DocumentTarget(target) => {
-                Ok((event.update_time, target.process_event(target_id, event)))
+            ListenerTarget::DocumentTarget(target, guard) => {
+                let msgs = target
+                    .process_event(target_id, database, guard.as_ref(), event)
+                    .await?;
+                Ok((event.update_time, msgs))
             }
             ListenerTarget::QueryTarget(target) => {
                 target
@@ -887,8 +915,10 @@ impl ListenerTarget {
         read_time: Timestamp,
     ) -> Result<(Timestamp, Vec<ResponseType>)> {
         match self {
-            ListenerTarget::DocumentTarget(target) => {
-                target.reset(target_id, database, read_time).await
+            ListenerTarget::DocumentTarget(target, guard) => {
+                target
+                    .reset(target_id, database, guard.as_ref(), read_time)
+                    .await
             }
             ListenerTarget::QueryTarget(target) => {
                 target.reset(target_id, database, read_time).await
@@ -907,13 +937,14 @@ impl DocumentTarget {
         &mut self,
         target_id: i32,
         database: &FirestoreDatabase,
+        guard: Option<&Guard>,
         resume_time: Option<Timestamp>,
     ) -> Result<(Timestamp, Vec<ResponseType>)> {
         // Determine the latest version at the pinned snapshot timestamp so concurrent writes after
         // `read_time` are delivered via the already-subscribed broadcast channel instead of
         // duplicating the initial snapshot.
         let read_time = Timestamp::now();
-        let (update_time, msg) = self.read(target_id, database, read_time).await?;
+        let (update_time, msg) = self.read(target_id, database, guard, read_time).await?;
         // Only send if newer than the resume_token
         let is_known = resume_time
             .zip(update_time)
@@ -926,11 +957,13 @@ impl DocumentTarget {
         &mut self,
         target_id: i32,
         database: &FirestoreDatabase,
+        guard: Option<&Guard>,
         read_time: Timestamp,
     ) -> Result<(Option<Timestamp>, ResponseType)> {
         let doc = database
             .get_doc(&self.name, ReadConsistency::ReadTime(read_time))
             .await?;
+        self.check(database, guard, doc.as_deref()).await?;
         self.last_read_time = read_time;
         Ok(match doc {
             // This is the current version, whether you like it or not.
@@ -942,35 +975,61 @@ impl DocumentTarget {
         })
     }
 
-    fn process_event(&mut self, target_id: i32, event: &DatabaseEvent) -> Vec<ResponseType> {
+    /// Fails unless the caller may see this version. Every version goes to the client after this.
+    async fn check(
+        &self,
+        database: &FirestoreDatabase,
+        guard: Option<&Guard>,
+        doc: Option<&StoredDocumentVersion>,
+    ) -> Result<()> {
+        let Some(guard) = guard else {
+            return Ok(());
+        };
+        let mut budget = LookupBudget::single_document();
+        guard
+            .check_get(database, &self.name, doc, &mut budget)
+            .await
+    }
+
+    async fn process_event(
+        &mut self,
+        target_id: i32,
+        database: &FirestoreDatabase,
+        guard: Option<&Guard>,
+        event: &DatabaseEvent,
+    ) -> Result<Vec<ResponseType>> {
         let Some(update) = event.updates.get(&self.name) else {
-            return vec![];
+            return Ok(vec![]);
         };
         let update_time = update.update_time();
         if self.last_read_time >= update_time {
-            return vec![];
+            return Ok(vec![]);
         }
+        let doc = update.stored_document();
+        self.check(database, guard, doc.map(Arc::as_ref)).await?;
         self.last_read_time = update_time;
 
-        vec![match update.to_document() {
-            Some(d) => document_change(target_id, d),
+        Ok(vec![match doc {
+            Some(d) => document_change(target_id, d.to_document()),
             None => document_delete(target_id, update.name(), update_time),
-        }]
+        }])
     }
 
     async fn reset(
         &mut self,
         target_id: i32,
         database: &FirestoreDatabase,
+        guard: Option<&Guard>,
         read_time: Timestamp,
     ) -> Result<(Timestamp, Vec<ResponseType>)> {
-        let (_, msg) = self.read(target_id, database, read_time).await?;
+        let (_, msg) = self.read(target_id, database, guard, read_time).await?;
         Ok((read_time, vec![target_reset(target_id), msg]))
     }
 }
 
 struct QueryTarget {
     query: Box<Query>,
+    guard: Option<Guard>,
     reset_on_update: bool,
     last_reset_time: Timestamp,
     doctargets_by_name: HashMap<DocumentRef, DocumentTarget>,
@@ -980,6 +1039,7 @@ impl QueryTarget {
         let reset_on_update = query.reset_on_update();
         Self {
             query,
+            guard: None,
             reset_on_update,
             last_reset_time: Timestamp::default(),
             doctargets_by_name: Default::default(),
@@ -1122,7 +1182,10 @@ impl QueryTarget {
                     .get_doc(&name, ReadConsistency::ReadTime(read_time))
                     .await?;
                 msgs.push(match doc {
-                    Some(doc) => document_removed_change(target_id, self.query.project_base(&doc)),
+                    Some(doc) => {
+                        self.left_query(target_id, database, &doc, read_time)
+                            .await?
+                    }
                     None => document_delete(target_id, &name, read_time),
                 });
             }
@@ -1135,6 +1198,33 @@ impl QueryTarget {
                 }),
             ))
         }
+    }
+
+    /// Reports a document that no longer matches. The rules that allowed the query say nothing
+    /// about its new version, so a client only gets that when it may read the document itself.
+    async fn left_query(
+        &self,
+        target_id: i32,
+        database: &FirestoreDatabase,
+        doc: &StoredDocumentVersion,
+        read_time: Timestamp,
+    ) -> Result<ResponseType> {
+        if let Some(guard) = &self.guard {
+            let mut budget = LookupBudget::single_document();
+            match guard
+                .check_get(database, &doc.name, Some(doc), &mut budget)
+                .await
+            {
+                Err(GenericDatabaseError::PermissionDenied(_)) => {
+                    return Ok(document_remove(target_id, &doc.name, read_time));
+                }
+                result => result?,
+            }
+        }
+        Ok(document_removed_change(
+            target_id,
+            self.query.project_base(doc),
+        ))
     }
 
     fn record_matches(&mut self, read_time: Timestamp, matches: &[QueryMatch]) {
@@ -1260,10 +1350,10 @@ impl QueryTarget {
                 {
                     // Enterprise signals filter exits on existing docs via
                     // DocumentChange(removed_target_ids) rather than DocumentRemove.
-                    msgs.push(document_removed_change(
-                        target_id,
-                        self.query.project_base(&existing_doc),
-                    ));
+                    msgs.push(
+                        self.left_query(target_id, database, &existing_doc, read_time)
+                            .await?,
+                    );
                     emitted_doc_changes += 1;
                 } else {
                     any_deleted = true;

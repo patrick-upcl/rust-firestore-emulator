@@ -111,6 +111,13 @@ struct Args {
         env = "FIRESTORE_EMULATOR_IMPORT"
     )]
     import_path: Option<PathBuf>,
+
+    /// Optional path to a file with Firestore Security Rules.
+    ///
+    /// Applies to every project, until a client loads rules for its own project. Without rules
+    /// every request has full access.
+    #[arg(long = "rules", value_name = "PATH", env = "FIRESTORE_EMULATOR_RULES")]
+    rules_path: Option<PathBuf>,
 }
 
 fn cli_io_import_error(path: &Path, err: io::Error) -> CliError {
@@ -224,6 +231,21 @@ async fn load_startup_snapshot(
     Ok(())
 }
 
+fn load_startup_rules(project: &FirestoreProject, path: &Path) -> Result<(), CliError> {
+    let error = |source: Box<dyn Error + Send + Sync>| CliError {
+        context: Some(Cow::Owned(format!(
+            "Could not load Security Rules from '{}'",
+            path.display()
+        ))),
+        source,
+        suggestion: None,
+    };
+    let source = std::fs::read_to_string(path).map_err(|err| error(err.into()))?;
+    project
+        .load_default_rules(&source)
+        .map_err(|err| error(err.into()))
+}
+
 #[cfg(unix)]
 fn shutdown_signal() -> Result<impl Future<Output = ()> + Send + 'static, CliError> {
     use tokio::signal::unix::{SignalKind, signal};
@@ -270,6 +292,7 @@ async fn main() -> Result<(), CliError> {
         transaction_idle_timeout_ms,
         transaction_max_lifetime_ms,
         import_path,
+        rules_path,
     } = Args::parse();
 
     // Create a new Firestore Project.
@@ -284,6 +307,9 @@ async fn main() -> Result<(), CliError> {
     // Make it live for the remainder of the program's life. ('static)
     let project = Box::leak(project);
 
+    if let Some(path) = &rules_path {
+        load_startup_rules(project, path)?;
+    }
     if let Some(ref path) = import_path {
         load_startup_snapshot(project, path).await?;
     }

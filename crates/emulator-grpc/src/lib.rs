@@ -17,6 +17,7 @@ use emulator_database::{
     query::Query,
     read_consistency::{ReadConsistency, StreamingConsistency},
     reference::{CollectionRef, DocumentRef, Ref, RootRef},
+    rules::{Access, Caller, LookupBudget},
 };
 use futures_util::{TryStreamExt, stream::BoxStream};
 use googleapis::google::{
@@ -30,7 +31,10 @@ use itertools::Itertools;
 use prost::{Message, encoding::encoded_len_varint};
 use tokio::sync::mpsc;
 use tokio_stream::{StreamExt, wrappers::ReceiverStream};
-use tonic::{Code, Request, Response, Result, Status, async_trait, codec::CompressionEncoding};
+use tonic::{
+    Code, Request, Response, Result, Status, async_trait, codec::CompressionEncoding,
+    metadata::MetadataMap,
+};
 use tracing::{Instrument, Level, Span, debug, debug_span, field::display, instrument};
 use utils::error_in_stream;
 pub use write_stream::write_stream;
@@ -42,6 +46,12 @@ mod write_stream;
 const MAX_MESSAGE_SIZE: usize = 50 * 1024 * 1024;
 const MAX_PIPELINE_RESPONSE_BYTES: usize = 1024 * 1024;
 
+/// The caller of a request. Take it before `Request::into_inner`.
+fn caller(metadata: &MetadataMap) -> Caller {
+    let header = metadata.get("authorization");
+    Caller::from_authorization(header.map(|value| value.as_bytes()))
+}
+
 fn rollback_new_txn_sync(database: &FirestoreDatabase, new_txn_bytes: &[u8]) {
     if !new_txn_bytes.is_empty()
         && let Ok(id) = new_txn_bytes.try_into()
@@ -51,12 +61,13 @@ fn rollback_new_txn_sync(database: &FirestoreDatabase, new_txn_bytes: &[u8]) {
 }
 
 struct NewTxnGuard {
-    database:  Arc<FirestoreDatabase>,
+    /// `None` without a new transaction.
+    database:  Option<Arc<FirestoreDatabase>>,
     txn_bytes: Vec<u8>,
 }
 
 impl NewTxnGuard {
-    fn new(database: Arc<FirestoreDatabase>, txn_bytes: Vec<u8>) -> Self {
+    fn new(database: Option<Arc<FirestoreDatabase>>, txn_bytes: Vec<u8>) -> Self {
         Self {
             database,
             txn_bytes,
@@ -73,7 +84,9 @@ impl NewTxnGuard {
 
     fn rollback(&mut self) {
         let txn_bytes = mem::take(&mut self.txn_bytes);
-        rollback_new_txn_sync(&self.database, &txn_bytes);
+        if let Some(database) = &self.database {
+            rollback_new_txn_sync(database, &txn_bytes);
+        }
     }
 }
 
@@ -84,28 +97,29 @@ impl Drop for NewTxnGuard {
 }
 
 async fn resolve_consistency<S>(
-    database: &Arc<FirestoreDatabase>,
+    access: &Access,
     selector: S,
 ) -> Result<(NewTxnGuard, ReadConsistency)>
 where
     S: TryInto<StreamingConsistency, Error = GenericDatabaseError>,
 {
-    let (new_transaction, read_consistency) = match selector.try_into()? {
+    let (new_txn_guard, read_consistency) = match selector.try_into()? {
         StreamingConsistency::NewTransaction(txn_opts) => {
+            let database = access.owner("a transaction with an id")?;
             let id = database.new_txn(txn_opts).await?;
             debug!("started new transaction");
-            (Vec::from(id), ReadConsistency::Transaction(id))
+            let guard = NewTxnGuard::new(Some(Arc::clone(database)), Vec::from(id));
+            (guard, ReadConsistency::Transaction(id))
         }
-        StreamingConsistency::Existing(read_consistency) => (Vec::new(), read_consistency),
+        StreamingConsistency::Existing(read_consistency) => {
+            (NewTxnGuard::new(None, Vec::new()), read_consistency)
+        }
     };
     debug!(?read_consistency);
     if let ReadConsistency::Transaction(id) = read_consistency {
         Span::current().record("txn_id", display(id));
     }
-    Ok((
-        NewTxnGuard::new(Arc::clone(database), new_transaction),
-        read_consistency,
-    ))
+    Ok((new_txn_guard, read_consistency))
 }
 
 fn take_guard(guard: &Mutex<Option<NewTxnGuard>>) -> Option<NewTxnGuard> {
@@ -146,7 +160,7 @@ impl Drop for BatchGetStream {
 }
 
 fn spawn_batch_get_worker(
-    database: Arc<FirestoreDatabase>,
+    database: Access,
     documents: Vec<DocumentRef>,
     projection: Option<Projection>,
     read_consistency: ReadConsistency,
@@ -177,6 +191,7 @@ fn spawn_batch_get_worker(
                 worker_completed.store(true, Ordering::Release);
                 return;
             }
+            let mut budget = LookupBudget::multi_document();
             for name in documents {
                 use batch_get_documents_response::Result::*;
                 let doc_result = tokio::select! {
@@ -185,7 +200,7 @@ fn spawn_batch_get_worker(
                         rollback_guard(&worker_guard);
                         return;
                     }
-                    res = database.get_doc(&name, read_consistency) => res,
+                    res = database.get_doc(&name, read_consistency, &mut budget) => res,
                 };
                 let msg = match doc_result {
                     Ok(doc) => Ok(BatchGetDocumentsResponse {
@@ -279,10 +294,11 @@ pub fn listen_stream<S>(
 where
     S: tokio_stream::Stream<Item = Result<ListenRequest>> + Send + Unpin + 'static,
 {
+    let caller = caller(request.metadata());
     let (clean_requests, err_rx) = forward_listen_requests(request.into_inner());
     let err_stream = futures_util::stream::once(err_rx).filter_map(|res| res.ok().map(Err));
     project
-        .listen(clean_requests)
+        .listen(caller, clean_requests)
         .map_err(Status::from)
         .chain(err_stream)
 }
@@ -389,6 +405,7 @@ impl Firestore for FirestoreEmulator {
         &self,
         request: Request<GetDocumentRequest>,
     ) -> Result<Response<Document>> {
+        let caller = caller(request.metadata());
         let GetDocumentRequest {
             name,
             mask,
@@ -403,9 +420,13 @@ impl Firestore for FirestoreEmulator {
 
         let doc = self
             .project
-            .database(&name.collection_ref.root_ref)
-            .await
-            .get_doc(&name, consistency_selector.try_into()?)
+            .access(&caller, &name.collection_ref.root_ref)
+            .await?
+            .get_doc(
+                &name,
+                consistency_selector.try_into()?,
+                &mut LookupBudget::single_document(),
+            )
             .await?
             .ok_or_else(|| Status::not_found(Code::NotFound.description()))?;
         Ok(Response::new(projection.project(&doc)))
@@ -426,6 +447,7 @@ impl Firestore for FirestoreEmulator {
         &self,
         request: Request<BatchGetDocumentsRequest>,
     ) -> Result<Response<Self::BatchGetDocumentsStream>> {
+        let caller = caller(request.metadata());
         let BatchGetDocumentsRequest {
             database,
             documents,
@@ -436,12 +458,12 @@ impl Firestore for FirestoreEmulator {
 
         error_in_stream(async {
             unimplemented_option!(request_options);
-            let database = self.project.database(&database.parse()?).await;
+            let database = self.project.access(&caller, &database.parse()?).await?;
             let documents: Vec<DocumentRef> = documents
                 .into_iter()
                 .map(|name| {
                     let doc_ref: DocumentRef = name.parse()?;
-                    check_doc_belongs_to_db(&doc_ref, &database.name)?;
+                    check_doc_belongs_to_db(&doc_ref, database.name())?;
                     Ok::<DocumentRef, Status>(doc_ref)
                 })
                 .try_collect()?;
@@ -469,6 +491,7 @@ impl Firestore for FirestoreEmulator {
         txn_id,
     ), err(level = Level::DEBUG))]
     async fn commit(&self, request: Request<CommitRequest>) -> Result<Response<CommitResponse>> {
+        let caller = caller(request.metadata());
         let CommitRequest {
             database,
             writes,
@@ -477,9 +500,9 @@ impl Firestore for FirestoreEmulator {
         } = request.into_inner();
         unimplemented_option!(request_options);
 
-        let database = self.project.database(&database.parse()?).await;
+        let database = self.project.access(&caller, &database.parse()?).await?;
         for write in &writes {
-            check_write_database(write, &database.name)?;
+            check_write_database(write, database.name())?;
         }
 
         let txn_id = if transaction.is_empty() {
@@ -504,6 +527,7 @@ impl Firestore for FirestoreEmulator {
         &self,
         request: Request<CreateDocumentRequest>,
     ) -> Result<Response<Document>> {
+        let caller = caller(request.metadata());
         let CreateDocumentRequest {
             parent,
             collection_id,
@@ -535,7 +559,7 @@ impl Firestore for FirestoreEmulator {
             ));
         }
         let col_ref: CollectionRef = format!("{parent_ref}/{collection_id}").parse()?;
-        let database = self.project.database(&col_ref.root_ref).await;
+        let database = self.project.access(&caller, &col_ref.root_ref).await?;
         let created = database
             .create_doc(&col_ref, &document_id, doc.fields, mask)
             .await?;
@@ -548,6 +572,7 @@ impl Firestore for FirestoreEmulator {
         &self,
         request: Request<ListDocumentsRequest>,
     ) -> Result<Response<ListDocumentsResponse>> {
+        let caller = caller(request.metadata());
         let ListDocumentsRequest {
             parent,
             collection_id,
@@ -562,7 +587,7 @@ impl Firestore for FirestoreEmulator {
         unimplemented_option!(request_options);
 
         let parent: Ref = parent.parse()?;
-        let database = self.project.database(parent.root()).await;
+        let database = self.project.access(&caller, parent.root()).await?;
         let (documents, next_page_token) = database
             .list_docs(
                 parent,
@@ -588,6 +613,7 @@ impl Firestore for FirestoreEmulator {
         &self,
         request: Request<UpdateDocumentRequest>,
     ) -> Result<Response<Document>> {
+        let caller = caller(request.metadata());
         let UpdateDocumentRequest {
             document,
             update_mask,
@@ -601,8 +627,8 @@ impl Firestore for FirestoreEmulator {
         let doc_ref: DocumentRef = doc.name.parse()?;
         let database = self
             .project
-            .database(&doc_ref.collection_ref.root_ref)
-            .await;
+            .access(&caller, &doc_ref.collection_ref.root_ref)
+            .await?;
         let updated = database
             .update_doc(&doc_ref, doc.fields, update_mask, current_document, mask)
             .await?;
@@ -615,6 +641,7 @@ impl Firestore for FirestoreEmulator {
         &self,
         request: Request<DeleteDocumentRequest>,
     ) -> Result<Response<Empty>> {
+        let caller = caller(request.metadata());
         let DeleteDocumentRequest {
             name,
             current_document,
@@ -625,8 +652,8 @@ impl Firestore for FirestoreEmulator {
         let doc_ref: DocumentRef = name.parse()?;
         let database = self
             .project
-            .database(&doc_ref.collection_ref.root_ref)
-            .await;
+            .access(&caller, &doc_ref.collection_ref.root_ref)
+            .await?;
         database.delete_doc(&doc_ref, current_document).await?;
         Ok(Response::new(Empty {}))
     }
@@ -637,6 +664,7 @@ impl Firestore for FirestoreEmulator {
         &self,
         request: Request<BeginTransactionRequest>,
     ) -> Result<Response<BeginTransactionResponse>> {
+        let caller = caller(request.metadata());
         let BeginTransactionRequest {
             database,
             options,
@@ -646,8 +674,9 @@ impl Firestore for FirestoreEmulator {
 
         let txn_id = self
             .project
-            .database(&database.parse()?)
-            .await
+            .access(&caller, &database.parse()?)
+            .await?
+            .owner("BeginTransaction")?
             .new_txn(options.unwrap_or(TransactionOptions::READ_WRITE))
             .await?;
 
@@ -660,14 +689,18 @@ impl Firestore for FirestoreEmulator {
     /// Rolls back a transaction.
     #[instrument(level = Level::DEBUG, skip_all, err(level = Level::DEBUG))]
     async fn rollback(&self, request: Request<RollbackRequest>) -> Result<Response<Empty>> {
+        let caller = caller(request.metadata());
         let RollbackRequest {
             database,
             transaction,
             request_options,
         } = request.into_inner();
         unimplemented_option!(request_options);
-        let database = self.project.database(&database.parse()?).await;
-        database.rollback(transaction.try_into()?).await?;
+        let database = self.project.access(&caller, &database.parse()?).await?;
+        database
+            .owner("Rollback")?
+            .rollback(transaction.try_into()?)
+            .await?;
         Ok(Response::new(Empty {}))
     }
 
@@ -680,6 +713,7 @@ impl Firestore for FirestoreEmulator {
         &self,
         request: Request<RunQueryRequest>,
     ) -> Result<Response<Self::RunQueryStream>> {
+        let caller = caller(request.metadata());
         let RunQueryRequest {
             parent,
             explain_options,
@@ -695,7 +729,7 @@ impl Firestore for FirestoreEmulator {
 
             let parent: Ref = parent.parse()?;
 
-            let database = self.project.database(parent.root()).await;
+            let database = self.project.access(&caller, parent.root()).await?;
 
             let (mut new_txn_guard, read_consistency) =
                 resolve_consistency(&database, consistency_selector).await?;
@@ -751,6 +785,7 @@ impl Firestore for FirestoreEmulator {
         &self,
         request: Request<ExecutePipelineRequest>,
     ) -> Result<Response<Self::ExecutePipelineStream>, Status> {
+        let caller = caller(request.metadata());
         let ExecutePipelineRequest {
             database,
             pipeline_type,
@@ -766,13 +801,14 @@ impl Firestore for FirestoreEmulator {
                 mandatory!(pipeline_type);
 
             let root_ref: RootRef = database.parse()?;
-            let database = self.project.database(&root_ref).await;
+            let database = self.project.access(&caller, &root_ref).await?;
 
             let (mut new_txn_guard, read_consistency) =
                 resolve_consistency(&database, consistency_selector).await?;
 
+            let owner = database.owner("ExecutePipeline")?;
             let (read_time, results) =
-                match pipeline::execute(&database, &root_ref, pipeline, read_consistency).await {
+                match pipeline::execute(owner, &root_ref, pipeline, read_consistency).await {
                     Ok(res) => res,
                     Err(err) => {
                         new_txn_guard.rollback();
@@ -810,6 +846,7 @@ impl Firestore for FirestoreEmulator {
         &self,
         request: Request<RunAggregationQueryRequest>,
     ) -> Result<Response<Self::RunAggregationQueryStream>> {
+        let caller = caller(request.metadata());
         let RunAggregationQueryRequest {
             parent,
             explain_options,
@@ -830,7 +867,7 @@ impl Firestore for FirestoreEmulator {
 
             let parent: Ref = parent.parse()?;
 
-            let database = self.project.database(parent.root()).await;
+            let database = self.project.access(&caller, parent.root()).await?;
 
             let (mut new_txn_guard, read_consistency) =
                 resolve_consistency(&database, consistency_selector).await?;
@@ -905,6 +942,7 @@ impl Firestore for FirestoreEmulator {
         &self,
         request: Request<ListCollectionIdsRequest>,
     ) -> Result<Response<ListCollectionIdsResponse>> {
+        let caller = caller(request.metadata());
         let ListCollectionIdsRequest {
             parent,
             page_size,
@@ -917,8 +955,9 @@ impl Firestore for FirestoreEmulator {
         let parent: Ref = parent.parse()?;
         let (collection_ids, next_page_token) = self
             .project
-            .database(parent.root())
-            .await
+            .access(&caller, parent.root())
+            .await?
+            .owner("ListCollectionIds")?
             .list_collection_ids(&parent, page_size, &page_token)
             .await?;
 
@@ -945,6 +984,7 @@ impl Firestore for FirestoreEmulator {
         &self,
         request: Request<BatchWriteRequest>,
     ) -> Result<Response<BatchWriteResponse>> {
+        let caller = caller(request.metadata());
         let BatchWriteRequest {
             database,
             writes,
@@ -956,8 +996,8 @@ impl Firestore for FirestoreEmulator {
 
         let (write_results, status) = self
             .project
-            .database(&database.parse()?)
-            .await
+            .access(&caller, &database.parse()?)
+            .await?
             .batch_write(writes)
             .await?;
 

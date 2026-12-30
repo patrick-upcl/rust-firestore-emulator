@@ -222,7 +222,9 @@ function parseApiError(res, text) {
  * @returns {Promise<T>}
  */
 async function requestJson(url, init = {}) {
-  const res = await fetch(url, init);
+  // The UI has full access, also when Security Rules are loaded.
+  const headers = { Authorization: "Bearer owner", ...init.headers };
+  const res = await fetch(url, { ...init, headers });
   const text = await res.text();
   if (!res.ok) {
     throw parseApiError(res, text);

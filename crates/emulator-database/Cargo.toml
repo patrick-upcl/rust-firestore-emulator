@@ -11,6 +11,7 @@ publish = { workspace = true }
 base64 = { workspace = true }
 bytes = { workspace = true }
 crc32fast = { workspace = true }
+emulator-rules = { workspace = true }
 futures-util = { workspace = true }
 googleapis = { workspace = true }
 itertools = { workspace = true }
@@ -18,6 +19,7 @@ prost = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 string_cache = { workspace = true }
 thiserror = { workspace = true }
+time = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tokio-stream = { workspace = true, features = ["sync"] }
 tonic = { workspace = true }

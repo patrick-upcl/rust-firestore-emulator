@@ -135,6 +135,12 @@ impl From<GenericDatabaseError> for RestError {
             GenericDatabaseError::NotImplemented(_) => {
                 (StatusCode::NOT_IMPLEMENTED, "UNIMPLEMENTED")
             }
+            GenericDatabaseError::PermissionDenied(_) => {
+                (StatusCode::FORBIDDEN, "PERMISSION_DENIED")
+            }
+            GenericDatabaseError::Unauthenticated(_) => {
+                (StatusCode::UNAUTHORIZED, "UNAUTHENTICATED")
+            }
         };
         Self::new(status, grpc_status, value.to_string())
     }

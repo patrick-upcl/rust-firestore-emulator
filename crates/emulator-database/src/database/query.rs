@@ -19,7 +19,9 @@ use googleapis::{
 use itertools::Itertools;
 use string_cache::DefaultAtom;
 
-use self::filter::{CompositeOperator, FieldOperator, Filter, UnaryOperator};
+pub(crate) use self::filter::{
+    CompositeOperator, FieldFilter, FieldOperator, Filter, UnaryOperator,
+};
 pub use self::find_nearest::FindNearest;
 pub use super::vector::DistanceMeasure;
 use super::{
@@ -879,6 +881,30 @@ impl Query {
         }
 
         Ok(())
+    }
+
+    pub(crate) fn parent(&self) -> &Ref {
+        &self.parent
+    }
+
+    pub(crate) fn from(&self) -> &[CollectionSelector] {
+        &self.from
+    }
+
+    pub(crate) fn filter(&self) -> Option<&Filter> {
+        self.filter.as_ref()
+    }
+
+    pub(crate) fn limit(&self) -> Option<usize> {
+        self.limit
+    }
+
+    pub(crate) fn offset(&self) -> usize {
+        self.offset
+    }
+
+    pub(crate) fn consistency(&self) -> ReadConsistency {
+        self.consistency
     }
 
     pub(crate) fn order_by(&self) -> &[Order] {

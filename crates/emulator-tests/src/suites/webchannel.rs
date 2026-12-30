@@ -50,15 +50,27 @@ fn take_chunk(text: &mut String) -> Option<Value> {
     Some(chunk)
 }
 
-struct Channel {
+pub(super) struct Channel {
     db:  TestDb,
     url: String,
 }
 
 impl Channel {
     async fn open(db: &TestDb, rpc: &str, first: Value) -> Self {
+        Self::open_as(db, Some("Bearer owner"), rpc, first).await
+    }
+
+    /// Sends the credentials in the body of the first request, like the SDK.
+    pub(super) async fn open_as(
+        db: &TestDb,
+        authorization: Option<&str>,
+        rpc: &str,
+        first: Value,
+    ) -> Self {
         let url = format!("{SERVICE}/{rpc}/channel?VER=8&CVER=22&RID=1");
-        let headers = encode("Authorization:Bearer owner\r\nX-Goog-Api-Key:k\r\n");
+        let authorization =
+            authorization.map_or_else(String::new, |value| format!("Authorization:{value}\r\n"));
+        let headers = encode(&format!("{authorization}X-Goog-Api-Key:k\r\n"));
         let body = format!("headers={headers}&{}", form(0, &[first]));
         let (status, answer) = post(db, &url, body).await;
         assert_eq!(status, StatusCode::OK, "{answer}");
@@ -69,6 +81,14 @@ impl Channel {
         Self {
             db:  db.clone(),
             url: format!("{SERVICE}/{rpc}/channel?VER=8&SID={sid}"),
+        }
+    }
+
+    /// The same session, with a header that later requests of the SDK do not have.
+    pub(super) fn with_authorization(&self, authorization: &str) -> Self {
+        Self {
+            db:  self.db.with_authorization(Some(authorization)),
+            url: self.url.clone(),
         }
     }
 
@@ -87,7 +107,12 @@ impl Channel {
         .await
     }
 
-    async fn send(&self, offset: u64, acknowledged: u64, message: Value) -> (StatusCode, Value) {
+    pub(super) async fn send(
+        &self,
+        offset: u64,
+        acknowledged: u64,
+        message: Value,
+    ) -> (StatusCode, Value) {
         post(
             &self.db,
             &format!("{}&RID=2&AID={acknowledged}", self.url),
@@ -96,7 +121,7 @@ impl Channel {
         .await
     }
 
-    async fn connect(&self, acknowledged: u64, params: &str) -> BackChannel {
+    pub(super) async fn connect(&self, acknowledged: u64, params: &str) -> BackChannel {
         let url = format!(
             "{}&RID=rpc&TYPE=xmlhttp&AID={acknowledged}{params}",
             self.url
@@ -118,7 +143,7 @@ impl Channel {
     }
 }
 
-struct BackChannel {
+pub(super) struct BackChannel {
     body: BodyDataStream,
     text: String,
 }
@@ -138,7 +163,7 @@ impl BackChannel {
     }
 
     /// The next messages with their ids, without keep-alives.
-    async fn messages(&mut self) -> Vec<Value> {
+    pub(super) async fn messages(&mut self) -> Vec<Value> {
         loop {
             let chunk = self.next().await.expect("back channel is open");
             if chunk[0][1] != json!(["noop"]) {

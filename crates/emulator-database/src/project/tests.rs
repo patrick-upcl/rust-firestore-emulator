@@ -390,7 +390,7 @@ async fn reconnecting_documents_listener_with_resume_token_while_writes_race_imp
 
     // Capture pre-import resume_token from an initial DocumentsTarget listener.
     let (req_tx, req_rx) = mpsc::channel(4);
-    let mut live_stream = project.listen(ReceiverStream::new(req_rx));
+    let mut live_stream = project.listen(Caller::Owner, ReceiverStream::new(req_rx));
     req_tx
         .send(ListenRequest {
             database: root.to_string(),
@@ -480,7 +480,7 @@ async fn reconnecting_documents_listener_with_resume_token_while_writes_race_imp
     // `import_time` is stamped after `old_db.mark_cleared()`, it strictly exceeds the
     // pre-import token and delivers the restored `v = 1` document.
     let (req2_tx, req2_rx) = mpsc::channel(4);
-    let mut reconnected = project.listen(ReceiverStream::new(req2_rx));
+    let mut reconnected = project.listen(Caller::Owner, ReceiverStream::new(req2_rx));
     req2_tx
         .send(ListenRequest {
             database: root.to_string(),

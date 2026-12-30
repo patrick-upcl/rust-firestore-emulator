@@ -6,6 +6,7 @@ import Module from "node:module";
 import path from "node:path";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { createDocument, getDatabase } from "../api.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "../..");
@@ -164,5 +165,23 @@ describe("Test-suite tooling regressions", () => {
     } finally {
       cjsModule._load = origLoad;
     }
+  });
+});
+
+describe("Security Rules", () => {
+  test("the Web UI identifies itself as the owner", async (t) => {
+    /** @type {Headers[]} */
+    const sent = [];
+    t.mock.method(globalThis, "fetch", async (/** @type {string} */ _url, /** @type {RequestInit} */ init) => {
+      sent.push(new Headers(init.headers));
+      return new Response("{}");
+    });
+    await getDatabase("p", "(default)");
+    await createDocument("projects/p/databases/(default)/documents", "c", "a", {});
+    assert.deepEqual(
+      sent.map((headers) => headers.get("Authorization")),
+      ["Bearer owner", "Bearer owner"]
+    );
+    assert.equal(sent[1]?.get("Content-Type"), "application/json");
   });
 });

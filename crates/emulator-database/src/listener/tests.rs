@@ -113,10 +113,11 @@ fn count_target_changes(msgs: &[ResponseType], kind: TargetChangeType) -> usize 
 }
 
 fn document_target(doc_ref: &DocumentRef) -> ListenerTarget {
-    ListenerTarget::DocumentTarget(DocumentTarget {
+    let target = DocumentTarget {
         name: doc_ref.clone(),
         last_read_time: Default::default(),
-    })
+    };
+    ListenerTarget::DocumentTarget(target, None)
 }
 
 async fn drain_until_no_change(
@@ -159,7 +160,7 @@ async fn dropping_response_stream_terminates_idle_listener_task() {
     let root: RootRef = "projects/p/databases/(default)".parse().unwrap();
     let (req_tx, req_rx) = mpsc::channel(4);
 
-    let mut resp_stream = project.listen(ReceiverStream::new(req_rx));
+    let mut resp_stream = project.listen(Caller::Owner, ReceiverStream::new(req_rx));
     req_tx
         .send(add_document_target_request(
             &root,
@@ -215,7 +216,10 @@ async fn query_and_document_target_watermarks_and_reset_consistency() {
         name: doc_ref.clone(),
         last_read_time: Default::default(),
     };
-    let (doc_reset_time, doc_msgs) = doc_target.reset(1, &db, Timestamp::now()).await.unwrap();
+    let (doc_reset_time, doc_msgs) = doc_target
+        .reset(1, &db, None, Timestamp::now())
+        .await
+        .unwrap();
     assert_eq!(doc_target.last_read_time, doc_reset_time);
     assert_eq!(doc_msgs.len(), 2);
     assert!(matches!(
@@ -226,7 +230,13 @@ async fn query_and_document_target_watermarks_and_reset_consistency() {
     assert!(matches!(&doc_msgs[1], ResponseType::DocumentChange(_)));
 
     let stale_doc_event = stored_doc_event(&db, doc_ref, doc_reset_time, Default::default());
-    assert!(doc_target.process_event(1, &stale_doc_event).is_empty());
+    assert!(
+        doc_target
+            .process_event(1, &db, None, &stale_doc_event)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
     // 2. QueryTarget::reset pins `last_reset_time` and ignores events at or before it.
     let mut target = QueryTarget::new(
@@ -254,7 +264,7 @@ async fn document_listener_rejects_invalid_resume_read_time() {
     let root: RootRef = "projects/p/databases/(default)".parse().unwrap();
     let (req_tx, req_rx) = mpsc::channel(4);
 
-    let mut resp_stream = project.listen(ReceiverStream::new(req_rx));
+    let mut resp_stream = project.listen(Caller::Owner, ReceiverStream::new(req_rx));
     req_tx
         .send(add_document_target_request(
             &root,
@@ -321,7 +331,7 @@ async fn buffered_pre_clear_events_are_ignored_on_compatible_listeners() {
 
     // 1. Direct Listener::process_event ignores events whose database handle is cleared.
     let (sender, mut rx) = mpsc::channel(16);
-    let mut listener = Listener::new(999, project, sender);
+    let mut listener = Listener::new(999, project, Caller::Owner, sender);
     listener.targets.insert(1, document_target(&doc_ref));
 
     let ts_event = Timestamp::now();
@@ -357,7 +367,7 @@ async fn buffered_pre_clear_events_are_ignored_on_compatible_listeners() {
         .unwrap();
 
     let (req_tx, req_rx) = mpsc::channel(4);
-    let mut resp_stream = project.listen(ReceiverStream::new(req_rx));
+    let mut resp_stream = project.listen(Caller::Owner, ReceiverStream::new(req_rx));
     req_tx
         .send(add_collection_query_target_request(&root, "col"))
         .await
@@ -422,7 +432,7 @@ async fn lagged_resubscribes_before_reset_and_converges_in_single_reset() {
     .unwrap();
 
     let (req_tx, req_rx) = mpsc::channel(4);
-    let mut resp_stream = project.listen(ReceiverStream::new(req_rx));
+    let mut resp_stream = project.listen(Caller::Owner, ReceiverStream::new(req_rx));
     req_tx
         .send(add_document_target_request(
             &root,
@@ -512,7 +522,7 @@ async fn toctou_clear_retries_during_add_target_and_reset() {
 
     let (sender, rx) = mpsc::channel(16);
     let mut resp_stream = ReceiverStream::new(rx);
-    let mut listener = Listener::new(1001, project, sender);
+    let mut listener = Listener::new(1001, project, Caller::Owner, sender);
     listener
         .add_target(Arc::clone(&db1), 1, document_target(&doc_ref), None)
         .await
@@ -575,7 +585,7 @@ async fn toctou_clear_retries_during_add_target_and_reset() {
     .unwrap();
     let (q_sender, q_rx) = mpsc::channel(16);
     let mut q_stream = ReceiverStream::new(q_rx);
-    let mut q_listener = Listener::new(1002, project, q_sender);
+    let mut q_listener = Listener::new(1002, project, Caller::Owner, q_sender);
     q_listener
         .add_target(
             Arc::clone(&db3),
@@ -659,7 +669,7 @@ async fn single_reset_convergence_for_compatible_document_listener() {
     .unwrap();
 
     let (req_tx, req_rx) = mpsc::channel(4);
-    let mut resp_stream = project.listen(ReceiverStream::new(req_rx));
+    let mut resp_stream = project.listen(Caller::Owner, ReceiverStream::new(req_rx));
     req_tx
         .send(add_document_target_request(
             &root,
@@ -708,7 +718,7 @@ async fn query_listener_terminates_with_failed_precondition_on_edition_change() 
     let col: CollectionRef = format!("{root}/col").parse().unwrap();
 
     let (req_tx, req_rx) = mpsc::channel(4);
-    let mut resp_stream = project.listen(ReceiverStream::new(req_rx));
+    let mut resp_stream = project.listen(Caller::Owner, ReceiverStream::new(req_rx));
     req_tx
         .send(add_collection_query_target_request(&root, "col"))
         .await
@@ -795,7 +805,7 @@ async fn clearing_edition_overridden_database_terminates_query_listener_without_
         db.set_enterprise_edition(overridden_enterprise);
 
         let (req_tx, req_rx) = mpsc::channel(4);
-        let mut resp_stream = project.listen(ReceiverStream::new(req_rx));
+        let mut resp_stream = project.listen(Caller::Owner, ReceiverStream::new(req_rx));
         req_tx
             .send(add_collection_query_target_request(&root, "col"))
             .await
@@ -870,7 +880,7 @@ async fn add_target_with_resume_type_retries_cleared_db_with_reset_and_rejects_e
 
     let (sender, rx) = mpsc::channel(16);
     let mut resp_stream = ReceiverStream::new(rx);
-    let mut listener = Listener::new(1003, project, sender);
+    let mut listener = Listener::new(1003, project, Caller::Owner, sender);
     let query = QueryBuilder::from_collection(col.clone())
         .build()
         .unwrap()
@@ -1217,7 +1227,7 @@ async fn query_listener_future_read_time_emits_add_no_change_remove_and_keeps_st
     let project = Box::leak(Box::new(FirestoreProject::new(FirestoreConfig::default())));
     let root: RootRef = "projects/p/databases/(default)".parse().unwrap();
     let (req_tx, req_rx) = mpsc::channel(4);
-    let mut resp_stream = project.listen(ReceiverStream::new(req_rx));
+    let mut resp_stream = project.listen(Caller::Owner, ReceiverStream::new(req_rx));
 
     let future = Timestamp {
         seconds: Timestamp::now().seconds + 60,

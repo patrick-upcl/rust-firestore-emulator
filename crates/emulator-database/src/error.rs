@@ -122,6 +122,12 @@ pub enum GenericDatabaseError {
     /// Operation is not implemented or not supported/enabled in this service.
     #[error("Not implemented: {0}")]
     NotImplemented(String),
+    /// Security Rules do not allow the operation.
+    #[error("Permission denied: {0}")]
+    PermissionDenied(String),
+    /// Security Rules apply and the caller sent credentials that cannot be read.
+    #[error("Unauthenticated: {0}")]
+    Unauthenticated(String),
 }
 
 impl GenericDatabaseError {
@@ -167,6 +173,8 @@ impl GenericDatabaseError {
             Self::FailedPrecondition(_) => tonic::Code::FailedPrecondition,
             Self::NotFound(_) => tonic::Code::NotFound,
             Self::NotImplemented(_) => tonic::Code::Unimplemented,
+            Self::PermissionDenied(_) => tonic::Code::PermissionDenied,
+            Self::Unauthenticated(_) => tonic::Code::Unauthenticated,
         }
     }
 }
@@ -181,7 +189,9 @@ impl From<GenericDatabaseError> for tonic::Status {
             | GenericDatabaseError::InvalidArgument(msg)
             | GenericDatabaseError::FailedPrecondition(msg)
             | GenericDatabaseError::NotFound(msg)
-            | GenericDatabaseError::NotImplemented(msg) => Self::new(value.grpc_code(), msg),
+            | GenericDatabaseError::NotImplemented(msg)
+            | GenericDatabaseError::PermissionDenied(msg)
+            | GenericDatabaseError::Unauthenticated(msg) => Self::new(value.grpc_code(), msg),
             GenericDatabaseError::InvalidReference(_, _) => {
                 Self::new(value.grpc_code(), value.to_string())
             }

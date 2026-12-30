@@ -1,4 +1,4 @@
-use std::{collections::HashSet, sync::Arc};
+use std::collections::HashSet;
 
 use axum::{
     Json,
@@ -6,11 +6,12 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use emulator_database::{
-    FirestoreDatabase, FirestoreProject,
+    FirestoreProject,
     projection::{Project, Projection},
     query::Query,
     read_consistency::ReadConsistency,
     reference::{CollectionRef, DocumentRef, Ref},
+    rules::{Access, LookupBudget},
 };
 use googleapis::{
     FieldMap,
@@ -29,7 +30,10 @@ use googleapis::{
 use serde_json::json;
 use tracing::{Level, Span, instrument};
 
-use super::query_params::{DocumentQueryParams, percent_decode_path_segment};
+use super::{
+    caller,
+    query_params::{DocumentQueryParams, percent_decode_path_segment},
+};
 use crate::error::{RestError, Result, parse_json_body, parse_rpc_body};
 
 const PHASE2_VERBS: &[&str] = &[
@@ -50,7 +54,7 @@ pub(super) async fn dispatch_documents(
     body: &[u8],
 ) -> Result<Response> {
     let params = DocumentQueryParams::parse(uri.query())?;
-    let db = project.database(parsed_ref.root()).await;
+    let db = project.access(&caller(headers), parsed_ref.root()).await?;
 
     match (method, parsed_ref, verb) {
         (Method::POST, parent @ (Ref::Root(_) | Ref::Document(_)), Some("listCollectionIds")) => {
@@ -97,14 +101,14 @@ pub(super) async fn dispatch_documents(
 
 #[instrument(level = Level::DEBUG, skip_all, fields(doc = %doc_ref), err(level = Level::DEBUG))]
 async fn handle_get_document(
-    db: &Arc<FirestoreDatabase>,
+    db: &Access,
     doc_ref: DocumentRef,
     params: DocumentQueryParams,
 ) -> Result<Response> {
     let consistency = params.read_consistency()?;
     let projection = params.mask().map(Projection::try_from).transpose()?;
     let doc = db
-        .get_doc(&doc_ref, consistency)
+        .get_doc(&doc_ref, consistency, &mut LookupBudget::single_document())
         .await?
         .ok_or_else(|| RestError::not_found_msg(format!("Document not found: {doc_ref}")))?;
     Ok(Json(projection.project(&doc)).into_response())
@@ -112,7 +116,7 @@ async fn handle_get_document(
 
 #[instrument(level = Level::DEBUG, skip_all, fields(collection = %col_ref), err(level = Level::DEBUG))]
 async fn handle_list_documents(
-    db: &Arc<FirestoreDatabase>,
+    db: &Access,
     col_ref: CollectionRef,
     params: DocumentQueryParams,
 ) -> Result<Response> {
@@ -171,7 +175,7 @@ fn parse_document_write_body(headers: &HeaderMap, body: &[u8]) -> Result<(String
 
 #[instrument(level = Level::DEBUG, skip_all, fields(collection = %col_ref), err(level = Level::DEBUG))]
 async fn handle_create_document(
-    db: &Arc<FirestoreDatabase>,
+    db: &Access,
     col_ref: CollectionRef,
     params: DocumentQueryParams,
     headers: &HeaderMap,
@@ -194,7 +198,7 @@ async fn handle_create_document(
 
 #[instrument(level = Level::DEBUG, skip_all, fields(doc = %doc_ref), err(level = Level::DEBUG))]
 async fn handle_update_document(
-    db: &Arc<FirestoreDatabase>,
+    db: &Access,
     doc_ref: DocumentRef,
     params: DocumentQueryParams,
     headers: &HeaderMap,
@@ -217,7 +221,7 @@ async fn handle_update_document(
 
 #[instrument(level = Level::DEBUG, skip_all, fields(doc = %doc_ref), err(level = Level::DEBUG))]
 async fn handle_delete_document(
-    db: &Arc<FirestoreDatabase>,
+    db: &Access,
     doc_ref: DocumentRef,
     params: DocumentQueryParams,
 ) -> Result<Response> {
@@ -228,7 +232,7 @@ async fn handle_delete_document(
 
 #[instrument(level = Level::DEBUG, skip_all, fields(parent = %parent), err(level = Level::DEBUG))]
 async fn handle_list_collection_ids(
-    db: &Arc<FirestoreDatabase>,
+    db: &Access,
     parent: Ref,
     headers: &HeaderMap,
     body: &[u8],
@@ -240,6 +244,7 @@ async fn handle_list_collection_ids(
         ));
     }
     let (collection_ids, next_page_token) = db
+        .owner("listCollectionIds")?
         .list_collection_ids(&parent, req.page_size, &req.page_token)
         .await?;
     Ok(Json(ListCollectionIdsResponse {
@@ -283,7 +288,7 @@ fn ensure_supported_query_options(
 
 #[instrument(level = Level::DEBUG, skip_all, fields(parent = %parent), err(level = Level::DEBUG))]
 async fn handle_run_query(
-    db: &Arc<FirestoreDatabase>,
+    db: &Access,
     parent: Ref,
     headers: &HeaderMap,
     body: &[u8],
@@ -346,7 +351,7 @@ async fn handle_run_query(
     err(level = Level::DEBUG)
 )]
 async fn handle_run_aggregation_query(
-    db: &Arc<FirestoreDatabase>,
+    db: &Access,
     parent: Ref,
     headers: &HeaderMap,
     body: &[u8],
@@ -406,8 +411,8 @@ async fn handle_run_aggregation_query(
     Ok(Json(response).into_response())
 }
 
-fn validate_request_database(req_database: &str, db: &FirestoreDatabase) -> Result<()> {
-    if !req_database.is_empty() && req_database != db.name.to_string() {
+fn validate_request_database(req_database: &str, db: &Access) -> Result<()> {
+    if !req_database.is_empty() && req_database != db.name().to_string() {
         return Err(RestError::bad_request(
             "request.database does not match target URL path",
         ));
@@ -416,11 +421,7 @@ fn validate_request_database(req_database: &str, db: &FirestoreDatabase) -> Resu
 }
 
 #[instrument(level = Level::DEBUG, skip_all, fields(count = tracing::field::Empty), err(level = Level::DEBUG))]
-async fn handle_batch_get(
-    db: &Arc<FirestoreDatabase>,
-    headers: &HeaderMap,
-    body: &[u8],
-) -> Result<Response> {
+async fn handle_batch_get(db: &Access, headers: &HeaderMap, body: &[u8]) -> Result<Response> {
     let req: BatchGetDocumentsRequest = parse_rpc_body(headers, body)?;
     Span::current().record("count", req.documents.len());
     validate_request_database(&req.database, db)?;
@@ -448,10 +449,10 @@ async fn handle_batch_get(
         .filter(|name| seen.insert(*name))
         .map(|name| {
             let doc_ref: DocumentRef = name.parse()?;
-            if doc_ref.collection_ref.root_ref != db.name {
+            if doc_ref.collection_ref.root_ref != *db.name() {
                 return Err(RestError::bad_request(format!(
                     "document {doc_ref} does not belong to database {}",
-                    db.name
+                    db.name()
                 )));
             }
             Ok(doc_ref)
@@ -459,14 +460,17 @@ async fn handle_batch_get(
         .collect::<Result<_>>()?;
 
     let read_time = db.get_read_time(read_consistency).await?;
+    let mut budget = LookupBudget::multi_document();
     let mut responses = Vec::with_capacity(documents.len());
     for name in documents {
         use batch_get_documents_response::Result::{Found, Missing};
         responses.push(BatchGetDocumentsResponse {
-            result:      Some(match db.get_doc(&name, read_consistency).await? {
-                Some(doc) => Found(projection.project(&doc)),
-                None => Missing(name.to_string()),
-            }),
+            result:      Some(
+                match db.get_doc(&name, read_consistency, &mut budget).await? {
+                    Some(doc) => Found(projection.project(&doc)),
+                    None => Missing(name.to_string()),
+                },
+            ),
             read_time:   Some(read_time),
             transaction: vec![],
         });
@@ -475,11 +479,7 @@ async fn handle_batch_get(
 }
 
 #[instrument(level = Level::DEBUG, skip_all, fields(count = tracing::field::Empty), err(level = Level::DEBUG))]
-async fn handle_commit(
-    db: &Arc<FirestoreDatabase>,
-    headers: &HeaderMap,
-    body: &[u8],
-) -> Result<Response> {
+async fn handle_commit(db: &Access, headers: &HeaderMap, body: &[u8]) -> Result<Response> {
     let req: CommitRequest = parse_rpc_body(headers, body)?;
     Span::current().record("count", req.writes.len());
     validate_request_database(&req.database, db)?;
@@ -548,7 +548,9 @@ mod tests {
         body::to_bytes,
         http::{HeaderMap, HeaderValue, StatusCode, header},
     };
-    use emulator_database::{FirestoreConfig, FirestoreProject, read_consistency::ReadConsistency};
+    use emulator_database::{
+        FirestoreConfig, FirestoreProject, read_consistency::ReadConsistency, rules::Caller,
+    };
     use googleapis::google::firestore::v1::Document;
     use googletest::prelude::*;
 
@@ -569,7 +571,7 @@ mod tests {
         let project: &'static FirestoreProject =
             Box::leak(Box::new(FirestoreProject::new(FirestoreConfig::default())));
         let root = "projects/p/databases/(default)".parse().unwrap();
-        let db = project.database(&root).await;
+        let db = project.access(&Caller::Owner, &root).await.unwrap();
         let top_col: CollectionRef = "projects/p/databases/(default)/documents/items"
             .parse()
             .unwrap();
@@ -603,10 +605,14 @@ mod tests {
             );
             assert_eq!(created.fields["a"].as_integer(), Some(7));
             assert!(
-                db.get_doc(&doc_ref, ReadConsistency::Default)
-                    .await
-                    .unwrap()
-                    .is_some()
+                db.get_doc(
+                    &doc_ref,
+                    ReadConsistency::Default,
+                    &mut LookupBudget::single_document()
+                )
+                .await
+                .unwrap()
+                .is_some()
             );
         }
 
@@ -646,7 +652,7 @@ mod tests {
         let project: &'static FirestoreProject =
             Box::leak(Box::new(FirestoreProject::new(FirestoreConfig::default())));
         let root = "projects/p/databases/(default)".parse().unwrap();
-        let db = project.database(&root).await;
+        let db = project.access(&Caller::Owner, &root).await.unwrap();
         let top_col: CollectionRef = "projects/p/databases/(default)/documents/items"
             .parse()
             .unwrap();
@@ -699,7 +705,7 @@ mod tests {
         let project: &'static FirestoreProject =
             Box::leak(Box::new(FirestoreProject::new(FirestoreConfig::default())));
         let root = "projects/p/databases/(default)".parse().unwrap();
-        let db = project.database(&root).await;
+        let db = project.access(&Caller::Owner, &root).await.unwrap();
         let doc_ref: DocumentRef = "projects/p/databases/(default)/documents/items/doc1"
             .parse()
             .unwrap();

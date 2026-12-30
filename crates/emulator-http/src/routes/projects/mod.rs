@@ -1,13 +1,14 @@
 use axum::{
     Router,
     extract::{DefaultBodyLimit, State},
-    http::{HeaderMap, Method, Uri},
+    http::{HeaderMap, HeaderValue, Method, Uri, header},
     response::Response,
     routing::{MethodRouter, any, get, post},
 };
 use emulator_database::{
     FirestoreProject,
     reference::{Ref, RootRef},
+    rules::Caller,
 };
 use query_params::percent_decode_path_segment;
 use tower_http::cors::{AllowHeaders, AllowMethods, AllowOrigin, CorsLayer};
@@ -80,6 +81,11 @@ pub(super) fn cors() -> CorsLayer {
         .allow_credentials(true)
         .allow_methods(AllowMethods::mirror_request())
         .allow_headers(AllowHeaders::mirror_request())
+}
+
+fn caller(headers: &HeaderMap) -> Caller {
+    let header = headers.get(header::AUTHORIZATION);
+    Caller::from_authorization(header.map(HeaderValue::as_bytes))
 }
 
 async fn dispatch_root_request(

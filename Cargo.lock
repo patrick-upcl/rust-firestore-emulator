@@ -440,6 +440,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "crc32fast",
+ "emulator-rules",
  "futures-util",
  "googleapis",
  "googletest",
@@ -451,6 +452,7 @@ dependencies = [
  "serde_json",
  "string_cache",
  "thiserror",
+ "time",
  "tokio",
  "tokio-stream",
  "tokio-test",
@@ -536,6 +538,7 @@ name = "emulator-tests"
 version = "1.2.0"
 dependencies = [
  "axum",
+ "base64 0.23.1",
  "bytes",
  "emulator-database",
  "emulator-grpc",
