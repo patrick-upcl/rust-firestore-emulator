@@ -5,6 +5,7 @@ use std::{future::Future, io, sync::Arc, time::Duration};
 use emulator_database::FirestoreProject;
 use emulator_tracing::Tracing;
 use http::header::CONTENT_TYPE;
+use hyper::body::Incoming;
 use hyper_util::{
     rt::{TokioIo, TokioTimer},
     server::{conn::auto, graceful::GracefulShutdown},
@@ -71,9 +72,7 @@ pub async fn run_with_shutdown_grace(
 
     let service = TowerToHyperService::new(
         ServiceBuilder::new()
-            .map_request(|req: http::Request<hyper::body::Incoming>| {
-                req.map(tonic::body::Body::new)
-            })
+            .map_request(|req: http::Request<Incoming>| req.map(tonic::body::Body::new))
             // route to our Axum service if the request is not a GRPC request
             .layer(multiplex::MultiplexLayer {
                 when:    is_not_a_grpc_request,
@@ -82,6 +81,44 @@ pub async fn run_with_shutdown_grace(
             .service(grpc_routes),
     );
 
+    serve("Firestore", service, listener, shutdown, shutdown_grace).await
+}
+
+/// Runs the Cloud Storage for Firebase emulator on its own `listener` until `shutdown` resolves.
+pub async fn run_storage(
+    listener: TcpListener,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> Result<()> {
+    let service = TowerToHyperService::new(emulator_storage::router());
+    serve(
+        "Storage",
+        service,
+        listener,
+        shutdown,
+        DEFAULT_SHUTDOWN_GRACE,
+    )
+    .await
+}
+
+/// Accepts connections for `service` until `shutdown` resolves.
+async fn serve<S, B>(
+    name: &str,
+    service: S,
+    listener: TcpListener,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+    shutdown_grace: Duration,
+) -> Result<()>
+where
+    S: hyper::service::Service<http::Request<Incoming>, Response = http::Response<B>>
+        + Clone
+        + Send
+        + 'static,
+    S::Future: Send + 'static,
+    S::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    B: http_body::Body + Send + 'static,
+    B::Data: Send,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
     let (cancel_tx, cancel_rx) = watch::channel(false);
     let (stream_guard_tx, mut stream_guard_rx) = mpsc::channel(1);
     let executor = ShutdownExecutor {
@@ -99,9 +136,9 @@ pub async fn run_with_shutdown_grace(
         .max_concurrent_streams(None);
 
     if enabled!(Level::INFO) {
-        info!("Firestore emulator listening on {}", listener.local_addr()?);
+        info!("{name} emulator listening on {}", listener.local_addr()?);
     } else {
-        eprintln!("Firestore emulator listening on {}", listener.local_addr()?);
+        eprintln!("{name} emulator listening on {}", listener.local_addr()?);
     }
 
     let graceful = GracefulShutdown::new();
@@ -194,9 +231,9 @@ pub async fn run_with_shutdown_grace(
     drop(tokio::time::timeout(Duration::from_millis(200), stream_guard_rx.recv()).await);
 
     if enabled!(Level::INFO) {
-        info!("Firestore emulator stopped");
+        info!("{name} emulator stopped");
     } else {
-        eprintln!("Firestore emulator stopped");
+        eprintln!("{name} emulator stopped");
     }
 
     Ok(())

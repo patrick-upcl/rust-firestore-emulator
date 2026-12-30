@@ -20,7 +20,7 @@ use emulator_database::{
     snapshot::{EXPORT_CHUNK_BYTES, SnapshotError},
 };
 use emulator_tracing::DefaultTracing;
-use firestore_emulator::run;
+use firestore_emulator::{run, run_storage};
 use tokio::net::TcpListener;
 use tracing::{Level, enabled, info};
 
@@ -65,6 +65,11 @@ struct Args {
     /// The host:port to which the emulator should be bound.
     #[arg(long, env = "FIRESTORE_EMULATOR_HOST")]
     host_port: SocketAddr,
+
+    /// The host:port for the Cloud Storage for Firebase emulator, which only runs when this is
+    /// set.
+    #[arg(long, env = "FIREBASE_STORAGE_EMULATOR_HOST")]
+    storage_host_port: Option<SocketAddr>,
 
     /// Enable more accurate lock timeouts.
     ///
@@ -259,6 +264,7 @@ async fn main() -> Result<(), CliError> {
 
     let Args {
         host_port,
+        storage_host_port,
         long_contention_timeout,
         default_enterprise,
         transaction_idle_timeout_ms,
@@ -281,25 +287,48 @@ async fn main() -> Result<(), CliError> {
     if let Some(ref path) = import_path {
         load_startup_snapshot(project, path).await?;
     }
-    let listener = TcpListener::bind(host_port).await.map_err(|err| CliError {
-        context:    Some(Cow::Borrowed(
-            "Could not start listener on provided address",
-        )),
-        source:     Box::new(err),
-        suggestion: Some(
-            "Use \"--host-port 127.0.0.1:0\" to listen to a random port on localhost.",
+    let listener = bind(
+        host_port,
+        "Use \"--host-port 127.0.0.1:0\" to listen to a random port on localhost.",
+    )
+    .await?;
+    let storage_listener = match storage_host_port {
+        Some(addr) => Some(
+            bind(
+                addr,
+                "Use \"--storage-host-port 127.0.0.1:0\" to listen to a random port on localhost.",
+            )
+            .await?,
         ),
-    })?;
+        None => None,
+    };
 
     let shutdown = shutdown_signal()?;
+    let storage_shutdown = shutdown_signal()?;
+    let storage = async {
+        match storage_listener {
+            Some(listener) => run_storage(listener, storage_shutdown).await,
+            None => Ok(()),
+        }
+    };
 
-    run(project, listener, shutdown, tracing)
-        .await
+    tokio::try_join!(run(project, listener, shutdown, tracing), storage)
+        .map(|_| ())
         .map_err(|source| CliError {
             context: None,
             source,
             suggestion: None,
         })
+}
+
+async fn bind(addr: SocketAddr, suggestion: &'static str) -> Result<TcpListener, CliError> {
+    TcpListener::bind(addr).await.map_err(|err| CliError {
+        context:    Some(Cow::Borrowed(
+            "Could not start listener on provided address",
+        )),
+        source:     Box::new(err),
+        suggestion: Some(suggestion),
+    })
 }
 
 #[cfg(test)]
@@ -417,6 +446,7 @@ mod tests {
         let default_args =
             Args::try_parse_from(["firestore-emulator", "--host-port", "127.0.0.1:8085"]).unwrap();
         assert_eq!(default_args.host_port, "127.0.0.1:8085".parse().unwrap());
+        assert_eq!(default_args.storage_host_port, None);
         assert!(!default_args.long_contention_timeout);
         assert!(!default_args.default_enterprise);
         assert_eq!(default_args.transaction_idle_timeout_ms, None);
@@ -427,6 +457,8 @@ mod tests {
             "firestore-emulator",
             "--host-port",
             "127.0.0.1:8085",
+            "--storage-host-port",
+            "127.0.0.1:9199",
             "--long-contention-timeout",
             "--default-enterprise",
             "--transaction-idle-timeout-ms",
@@ -438,6 +470,7 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(args.host_port, "127.0.0.1:8085".parse().unwrap());
+        assert_eq!(args.storage_host_port, "127.0.0.1:9199".parse().ok());
         assert!(args.long_contention_timeout);
         assert!(args.default_enterprise);
         assert_eq!(args.transaction_idle_timeout_ms.unwrap().get(), 2000);
@@ -473,6 +506,7 @@ mod tests {
         let cmd = Args::command();
         for (arg_id, expected_env) in [
             ("host_port", "FIRESTORE_EMULATOR_HOST"),
+            ("storage_host_port", "FIREBASE_STORAGE_EMULATOR_HOST"),
             (
                 "long_contention_timeout",
                 "FIRESTORE_EMULATOR_LONG_CONTENTION_TIMEOUT",

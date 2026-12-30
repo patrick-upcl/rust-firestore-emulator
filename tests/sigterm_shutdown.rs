@@ -49,8 +49,25 @@ impl Drop for ChildGuard {
 
 #[test]
 fn sigterm_triggers_graceful_shutdown_with_zero_exit_code() {
+    assert_graceful_shutdown(&["--host-port", "127.0.0.1:0"]);
+}
+
+#[test]
+fn sigterm_also_stops_the_storage_emulator() {
+    let stderr = assert_graceful_shutdown(&[
+        "--host-port",
+        "127.0.0.1:0",
+        "--storage-host-port",
+        "127.0.0.1:0",
+    ]);
+    assert!(stderr.contains("Storage emulator listening on 127.0.0.1:"));
+    assert!(stderr.contains("Storage emulator stopped"));
+}
+
+fn assert_graceful_shutdown(args: &[&str]) -> String {
     let mut child = Command::new(env!("CARGO_BIN_EXE_firestore-emulator"))
-        .args(["--host-port", "127.0.0.1:0"])
+        .args(args)
+        .env_remove("FIREBASE_STORAGE_EMULATOR_HOST")
         .env("RUST_LOG", "OFF")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -152,4 +169,5 @@ fn sigterm_triggers_graceful_shutdown_with_zero_exit_code() {
         "expected 'Firestore emulator stopped' in stderr; got:\n{}",
         stderr_lines.join("\n")
     );
+    stderr_lines.join("\n")
 }
