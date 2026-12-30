@@ -1,3 +1,4 @@
+import { Storage } from '@google-cloud/storage';
 import { FirebaseApp, deleteApp, initializeApp } from 'firebase/app';
 import {
     FirebaseStorage,
@@ -121,5 +122,53 @@ const host = process.env['FIREBASE_STORAGE_EMULATOR_HOST'];
         await expect(deleteObject(file)).rejects.toMatchObject(notFound);
         await expect(getMetadata(file)).rejects.toMatchObject(notFound);
         await expect(getBytes(file)).rejects.toMatchObject(notFound);
+    });
+});
+
+/** The library behind `firebase-admin/storage`. Only runs when the emulator serves Storage. */
+(host ? describe : describe.skip)('Cloud Storage with the server SDK', () => {
+    const storage = new Storage({ projectId: 'demo-storage', apiEndpoint: `http://${host}` });
+    const bucket = storage.bucket('demo-storage-server.test');
+
+    beforeEach(() => bucket.deleteFiles());
+
+    test.each([true, false])('save, read and delete (resumable: %s)', async resumable => {
+        const file = bucket.file('dir/ä + ü?.txt');
+        expect(await file.exists()).toEqual([false]);
+        await file.save('hello', { resumable, contentType: 'text/plain', metadata: { metadata: { color: 'red' } } });
+        expect(await file.exists()).toEqual([true]);
+        expect((await file.download()).toString()).toBe('hello');
+
+        await file.setMetadata({ cacheControl: 'no-store', metadata: { color: null, size: 'L' } });
+        const [metadata] = await file.getMetadata();
+        expect(metadata).toMatchObject({ size: '5', contentType: 'text/plain', cacheControl: 'no-store' });
+        expect(metadata.metadata).toEqual({ size: 'L' });
+
+        await file.delete();
+        await expect(file.delete()).rejects.toMatchObject({ code: 404 });
+    });
+
+    test('upload in chunks', async () => {
+        const data = Buffer.alloc(600_000, 'abc');
+        await bucket.file('chunks').save(data, { chunkSize: 256 * 1024 });
+        expect((await bucket.file('chunks').download())[0].equals(data)).toBe(true);
+    });
+
+    test('list pages and delete by prefix', async () => {
+        await Promise.all(['a/1', 'a/2', 'a/3', 'b/1'].map(name => bucket.file(name).save(name)));
+        const [page, next] = await bucket.getFiles({ prefix: 'a/', maxResults: 2, autoPaginate: false });
+        expect(page.map(file => file.name)).toEqual(['a/1', 'a/2']);
+        expect(page[0].metadata.size).toBe('3');
+        const [rest] = await bucket.getFiles(next);
+        expect(rest.map(file => file.name)).toEqual(['a/3']);
+
+        await bucket.deleteFiles({ prefix: 'a/' });
+        const [left] = await bucket.getFiles();
+        expect(left.map(file => file.name)).toEqual(['b/1']);
+    });
+
+    test('what is missing says so', async () => {
+        await bucket.file('a').save('a');
+        await expect(bucket.file('a').copy('b')).rejects.toMatchObject({ code: 501 });
     });
 });
