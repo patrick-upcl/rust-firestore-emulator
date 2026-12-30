@@ -6,7 +6,7 @@ use futures_util::{
     stream::{Stream, try_unfold},
 };
 use googleapis::google::firestore::v1::{WriteRequest, WriteResponse};
-use tonic::{Result, Status};
+use tonic::{Request, Result, Status};
 use tracing::{Level, instrument};
 
 static NEXT_STREAM_ID: AtomicU64 = AtomicU64::new(1);
@@ -20,7 +20,7 @@ struct Session {
 }
 
 /// Handles one `Write` stream, independent of the transport: `WriteRequest`s in, `WriteResponse`s
-/// out.
+/// out. Like in gRPC, the metadata of `request` carries the credentials of the caller.
 ///
 /// The first request only opens the stream. Each later request is one atomic commit, applied in
 /// order. The first error ends the stream. A request is only read once the response to the previous
@@ -28,13 +28,13 @@ struct Session {
 /// them.
 pub fn write_stream<S>(
     project: &'static FirestoreProject,
-    requests: S,
+    request: Request<S>,
 ) -> impl Stream<Item = Result<WriteResponse>> + Send + 'static
 where
     S: Stream<Item = Result<WriteRequest>> + Send + Unpin + 'static,
 {
     try_unfold(
-        (requests, None::<Session>),
+        (request.into_inner(), None::<Session>),
         move |(mut requests, session)| async move {
             let Some(request) = requests.try_next().await? else {
                 return Ok(None);

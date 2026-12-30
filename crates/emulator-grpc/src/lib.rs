@@ -269,6 +269,24 @@ where
     (Box::pin(clean_requests), err_rx)
 }
 
+/// Handles one `Listen` stream, independent of the transport: `ListenRequest`s in,
+/// `ListenResponse`s out. Like in gRPC, the metadata of `request` carries the credentials of the
+/// caller.
+pub fn listen_stream<S>(
+    project: &'static FirestoreProject,
+    request: Request<S>,
+) -> impl tokio_stream::Stream<Item = Result<ListenResponse>> + Send + 'static
+where
+    S: tokio_stream::Stream<Item = Result<ListenRequest>> + Send + Unpin + 'static,
+{
+    let (clean_requests, err_rx) = forward_listen_requests(request.into_inner());
+    let err_stream = futures_util::stream::once(err_rx).filter_map(|res| res.ok().map(Err));
+    project
+        .listen(clean_requests)
+        .map_err(Status::from)
+        .chain(err_stream)
+}
+
 fn chunk_pipeline_responses(
     mut new_txn_guard: NewTxnGuard,
     results: Vec<Document>,
@@ -862,10 +880,7 @@ impl Firestore for FirestoreEmulator {
         &self,
         request: Request<tonic::Streaming<WriteRequest>>,
     ) -> Result<Response<Self::WriteStream>> {
-        Ok(Response::new(Box::pin(write_stream(
-            self.project,
-            request.into_inner(),
-        ))))
+        Ok(Response::new(Box::pin(write_stream(self.project, request))))
     }
 
     /// Server streaming response type for the Listen method.
@@ -878,14 +893,10 @@ impl Firestore for FirestoreEmulator {
         &self,
         request: Request<tonic::Streaming<ListenRequest>>,
     ) -> Result<Response<Self::ListenStream>> {
-        let (clean_requests, err_rx) = forward_listen_requests(request.into_inner());
-        let err_stream = futures_util::stream::once(err_rx).filter_map(|res| res.ok().map(Err));
-        let stream = self
-            .project
-            .listen(clean_requests)
-            .map_err(Status::from)
-            .chain(err_stream);
-        Ok(Response::new(Box::pin(stream)))
+        Ok(Response::new(Box::pin(listen_stream(
+            self.project,
+            request,
+        ))))
     }
 
     /// Lists all the collection IDs underneath a document.

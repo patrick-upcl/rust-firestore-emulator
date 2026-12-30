@@ -10,7 +10,7 @@ use googletest::prelude::*;
 use rstest::rstest;
 use tokio::sync::mpsc;
 use tokio_stream::{StreamExt, wrappers::ReceiverStream};
-use tonic::{Code, Status, Streaming};
+use tonic::{Code, Request, Status, Streaming};
 
 use crate::harness::{
     builders::{WriteBatchSpec, pre_exists, tf_server_timestamp},
@@ -225,7 +225,10 @@ async fn handler_works_on_any_stream_and_forwards_transport_errors() {
     let db = TestEnv::new().build_db();
     let responses: Vec<_> = emulator_grpc::write_stream(
         db.project(),
-        tokio_stream::iter([Ok(handshake()), Err(Status::cancelled("gone"))]),
+        Request::new(tokio_stream::iter([
+            Ok(handshake()),
+            Err(Status::cancelled("gone")),
+        ])),
     )
     .collect()
     .await;
