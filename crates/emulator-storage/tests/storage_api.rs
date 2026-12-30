@@ -462,3 +462,170 @@ async fn cors_allows_credentials_and_exposes_upload_headers() {
             .contains("x-goog-upload-url")
     );
 }
+
+/// Sends `body` to the JSON API of server SDKs.
+async fn upload_range(router: &Router, url: &str, range: &str, body: &'static str) -> Reply {
+    send(router, Method::PUT, url, &[("content-range", range)], body).await
+}
+
+async fn start_upload(router: &Router, name: &str) -> String {
+    let uri = format!("/upload/storage/v1/b/bucket/o?uploadType=resumable&name={name}");
+    let headers = [("x-upload-content-type", "text/css")];
+    let reply = send(router, Method::POST, &uri, &headers, "{}").await;
+    assert_eq!(reply.status, StatusCode::OK);
+    let url = reply.header("location");
+    let url = url.strip_prefix("http://storage.test:9199").unwrap();
+    assert!(url.starts_with("/upload/storage/v1/b/bucket/o?"));
+    url.to_owned()
+}
+
+#[rstest]
+#[case::node("")]
+#[case::others("/storage/v1")]
+#[case::python_downloads("/download/storage/v1")]
+#[tokio::test]
+async fn server_sdks_work_with_objects(#[case] prefix: &str) {
+    let router = emulator_storage::router();
+    let metadata = json!({ "name": "a/b", "metadata": { "k": "v" }, "crc32c": "4waSgw==" });
+    let reply = send(
+        &router,
+        Method::POST,
+        "/upload/storage/v1/b/bucket/o?uploadType=multipart",
+        &MULTIPART[1..],
+        multipart(&metadata, "123456789"),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK);
+    let generation = reply.json()["generation"].as_str().unwrap().to_owned();
+
+    let object = format!("{prefix}/b/bucket/o/a%2Fb");
+    let listed = get(&router, &format!("{prefix}/b/bucket/o?prefix=a")).await;
+    assert_eq!(listed.json()["items"], json!([reply.json()]));
+    let data = get(
+        &router,
+        &format!("{object}?alt=media&generation={generation}"),
+    )
+    .await;
+    assert_eq!(data.body, "123456789");
+    let patch = json!({ "contentType": "text/css", "metadata": { "k": null } }).to_string();
+    let patched = send(&router, Method::PATCH, &object, &[], patch)
+        .await
+        .json();
+    assert_eq!(patched["contentType"], "text/css");
+    assert_eq!(patched["metadata"], Value::Null);
+
+    let old = send(
+        &router,
+        Method::DELETE,
+        &format!("{object}?generation=1"),
+        &[],
+        "",
+    )
+    .await;
+    assert_eq!(old.status, StatusCode::NOT_FOUND);
+    let deleted = send(&router, Method::DELETE, &object, &[], "").await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT);
+    assert_eq!(get(&router, &object).await.status, StatusCode::NOT_FOUND);
+}
+
+#[gtest]
+#[tokio::test]
+async fn server_sdks_upload_in_chunks() {
+    let router = emulator_storage::router();
+    let url = start_upload(&router, "x").await;
+    let none = upload_range(&router, &url, "bytes */9", "").await;
+    expect_eq!(none.status, StatusCode::PERMANENT_REDIRECT);
+    expect_eq!(none.header("range"), "");
+    for range in ["bytes 0-4/9", "bytes */9"] {
+        let body = if range.contains('*') { "" } else { "12345" };
+        let reply = upload_range(&router, &url, range, body).await;
+        expect_eq!(reply.status, StatusCode::PERMANENT_REDIRECT, "{range}");
+        expect_eq!(reply.header("range"), "bytes=0-4", "{range}");
+    }
+    let gap = upload_range(&router, &url, "bytes 7-8/9", "89").await;
+    expect_eq!(gap.status, StatusCode::BAD_REQUEST);
+    let done = upload_range(&router, &url, "bytes 5-8/9", "6789").await;
+    expect_eq!(done.status, StatusCode::OK);
+    expect_eq!(done.json()["size"], "9");
+    expect_eq!(done.json()["contentType"], "text/css");
+    expect_eq!(done.json()["crc32c"], "4waSgw==");
+    let again = upload_range(&router, &url, "bytes */9", "").await;
+    expect_eq!(again.status, StatusCode::GONE);
+}
+
+#[rstest]
+#[case::rest_of_unknown_length("bytes 0-*/*", "123", "3")]
+#[case::empty("bytes */0", "", "0")]
+#[tokio::test]
+async fn server_sdks_upload_in_one_request(
+    #[case] range: &str,
+    #[case] body: &'static str,
+    #[case] size: &str,
+) {
+    let router = emulator_storage::router();
+    let url = start_upload(&router, "x").await;
+    let done = upload_range(&router, &url, range, body).await;
+    assert_eq!(done.status, StatusCode::OK);
+    assert_eq!(done.json()["size"], size);
+}
+
+#[rstest]
+#[case(Method::GET, "/b/bucket", "", "GET /b/bucket")]
+#[case(
+    Method::POST,
+    "/b/bucket/o/x/rewriteTo/b/bucket/o/y",
+    "{}",
+    "rewriteTo"
+)]
+#[case(Method::PUT, "/storage/v1/b/bucket/o/x", "{}", "PUT /storage/v1")]
+#[case(Method::GET, "/b/bucket/o?versions=true", "", "'versions'")]
+#[case(
+    Method::DELETE,
+    "/b/bucket/o/x?ifGenerationMatch=1",
+    "",
+    "'ifGenerationMatch'"
+)]
+#[case(Method::PATCH, "/b/bucket/o/x", r#"{"acl":[]}"#, "'acl'")]
+#[case(
+    Method::PATCH,
+    "/b/bucket/o/x",
+    r#"{"storageClass":"NEARLINE"}"#,
+    "'storageClass'"
+)]
+#[case(
+    Method::PATCH,
+    "/b/bucket/o/x",
+    r#"{"metadata":{"firebaseStorageDownloadTokens":"t"}}"#,
+    "'firebaseStorageDownloadTokens'"
+)]
+#[case(
+    Method::POST,
+    "/upload/storage/v1/b/bucket/o?uploadType=media&name=x",
+    "",
+    "'media'"
+)]
+#[tokio::test]
+async fn the_rest_of_the_json_api_is_not_implemented(
+    #[case] method: Method,
+    #[case] uri: &str,
+    #[case] body: &'static str,
+    #[case] what: &str,
+) {
+    let router = emulator_storage::router();
+    put(&router, "x", "data").await;
+    let reply = send(&router, method, uri, &[], body).await;
+    assert_eq!(reply.status, StatusCode::NOT_IMPLEMENTED);
+    let message = reply.json()["error"]["message"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        message.starts_with("Not implemented in this emulator"),
+        "{message}"
+    );
+    assert!(message.contains(what), "{message}");
+    assert_eq!(
+        get(&router, "/v0/b/bucket/o/x").await.status,
+        StatusCode::OK
+    );
+}

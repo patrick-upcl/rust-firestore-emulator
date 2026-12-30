@@ -29,6 +29,11 @@ impl Error {
         Self::new(StatusCode::NOT_FOUND, "Not Found.")
     }
 
+    pub(crate) fn not_implemented(what: impl std::fmt::Display) -> Self {
+        let message = format!("Not implemented in this emulator: {what}.");
+        Self::new(StatusCode::NOT_IMPLEMENTED, message)
+    }
+
     pub(crate) fn internal(source: impl std::fmt::Display) -> Self {
         Self::new(StatusCode::INTERNAL_SERVER_ERROR, source.to_string())
     }

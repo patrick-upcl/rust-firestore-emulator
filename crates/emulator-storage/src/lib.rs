@@ -35,6 +35,7 @@ use crate::{
 };
 
 mod error;
+mod json_api;
 mod object;
 mod store;
 mod upload;
@@ -65,11 +66,11 @@ type Shared = State<Arc<Emulator>>;
 
 /// Builds the HTTP service, with its own empty set of buckets.
 pub fn router() -> Router {
-    let emulator = Emulator {
+    let emulator = Arc::new(Emulator {
         store:    Mutex::default(),
         sessions: Mutex::default(),
         pending:  Arc::new(Semaphore::new(MAX_PENDING)),
-    };
+    });
     Router::new()
         .route("/v0/b/{bucket}/o", get(list_objects).post(upload_object))
         .route(
@@ -77,8 +78,9 @@ pub fn router() -> Router {
             get(get_object).patch(update_object).delete(delete_object),
         )
         .route("/internal/reset", post(reset))
-        .fallback(async || Error::not_found())
-        .with_state(Arc::new(emulator))
+        .merge(json_api::router(&emulator))
+        .fallback(json_api::not_implemented)
+        .with_state(emulator)
         .layer(
             CorsLayer::new()
                 .allow_origin(Any)
@@ -419,13 +421,15 @@ impl Emulator {
         let (md5_hash, crc32c) = tokio::task::spawn_blocking(move || checksums(&hashed))
             .await
             .map_err(Error::internal)?;
-        match upload.metadata.get("md5Hash").and_then(Value::as_str) {
-            Some(expected) if expected != md5_hash => {
-                return Err(Error::bad_request(format!(
-                    "The MD5 hash of the data is {md5_hash}, not {expected}."
-                )));
+        for (field, actual) in [("md5Hash", &md5_hash), ("crc32c", &crc32c)] {
+            match upload.metadata.get(field).and_then(Value::as_str) {
+                Some(expected) if expected != actual => {
+                    return Err(Error::bad_request(format!(
+                        "The {field} of the data is {actual}, not {expected}."
+                    )));
+                }
+                _ => {}
             }
-            _ => {}
         }
         let mut user = UserMetadata::default();
         user.patch(&upload.metadata)?;

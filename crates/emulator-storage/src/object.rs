@@ -16,6 +16,17 @@ const CONTENT_FIELDS: [&str; 5] = [
     "contentType",
 ];
 
+/// What a client may also set in Cloud Storage. Ignoring it would hide that it has no effect.
+const NOT_IMPLEMENTED: [&str; 7] = [
+    "acl",
+    "contexts",
+    "customTime",
+    "eventBasedHold",
+    "retention",
+    "storageClass",
+    "temporaryHold",
+];
+
 /// Limit for the metadata of one object, in bytes.
 pub(crate) const MAX_METADATA: usize = 64 * 1024;
 
@@ -30,6 +41,12 @@ pub(crate) struct UserMetadata {
 impl UserMetadata {
     /// Applies a metadata JSON object: `null` removes a value, and what is not named stays.
     pub(crate) fn patch(&mut self, json: &Map<String, Value>) -> Result<()> {
+        for field in NOT_IMPLEMENTED {
+            let value = json.get(field).unwrap_or(&Value::Null);
+            if !matches!(value, Value::Null | Value::Bool(false)) && value != "STANDARD" {
+                return Err(Error::not_implemented(format!("the metadata '{field}'")));
+            }
+        }
         for field in CONTENT_FIELDS {
             if let Some(value) = json.get(field) {
                 patch_entry(&mut self.content, field, value)?;
@@ -39,6 +56,11 @@ impl UserMetadata {
             None => {}
             Some(Value::Null) => self.custom.clear(),
             Some(Value::Object(custom)) => {
+                // Server SDKs choose a download token this way; here every upload gets its own.
+                let token = "firebaseStorageDownloadTokens";
+                if custom.get(token).is_some_and(|value| !value.is_null()) {
+                    return Err(Error::not_implemented(format!("the metadata '{token}'")));
+                }
                 for (key, value) in custom {
                     patch_entry(&mut self.custom, key.clone(), value)?;
                 }

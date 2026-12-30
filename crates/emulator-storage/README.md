@@ -1,7 +1,7 @@
 # emulator-storage
 
 ## Overview
-In-memory emulator for Cloud Storage for Firebase. It serves the `/v0` REST API that the `firebase/storage` web client uses, on its own port (`--storage-host-port` / `FIREBASE_STORAGE_EMULATOR_HOST`). It depends on no other workspace crate.
+In-memory emulator for Cloud Storage for Firebase. It serves the `/v0` REST API that the `firebase/storage` web client uses, and what server SDKs such as the Firebase Admin SDK need of the Cloud Storage JSON API, on its own port (`--storage-host-port` / `FIREBASE_STORAGE_EMULATOR_HOST`). It depends on no other workspace crate.
 
 Every caller has full access; credentials are not read.
 
@@ -16,10 +16,20 @@ Every caller has full access; credentials are not read.
 | `DELETE /v0/b/{bucket}/o/{path}` | Delete |
 | `POST /internal/reset` | Empty every bucket and drop unfinished uploads |
 
+Server SDKs find the emulator through `STORAGE_EMULATOR_HOST=http://127.0.0.1:9199`, which the Node.js Admin SDK derives from `FIREBASE_STORAGE_EMULATOR_HOST`. For them:
+
+| Request | Purpose |
+| --- | --- |
+| `POST /upload/storage/v1/b/{bucket}/o?uploadType=…` | Upload, `multipart` or `resumable` (then `PUT` to the returned `Location`) |
+| `GET …/b/{bucket}/o` | List with metadata: `prefix`, `delimiter`, `pageToken`, `maxResults` |
+| `GET`, `PATCH`, `DELETE …/b/{bucket}/o/{path}` | As with `/v0`; `generation` must be the latest one |
+
+`…` is `/storage/v1`, `/download/storage/v1` or nothing. Everything else is a `501` that names what is missing.
+
 A bucket exists as soon as it is named, and is empty until something is uploaded.
 
 ## Not Supported
-- The Google Cloud Storage JSON and XML APIs that *server* SDKs such as `@google-cloud/storage` use.
+- From the JSON API: requests about buckets, copying and moving, composing, access control, preconditions (`ifGenerationMatch`), older versions, signed URLs, batches, and choosing the download token.
 - App Check, persistence, object versioning, and uploads without `X-Goog-Upload-Protocol`.
 - Object names with an empty path segment (`a//b`, `a/`) are refused. Cloud Storage for Firebase [does not support them](https://firebase.google.com/docs/reference/js/storage#listall_5672645) either.
 
