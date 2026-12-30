@@ -3,13 +3,14 @@ use axum::{
     extract::{DefaultBodyLimit, State},
     http::{HeaderMap, Method, Uri},
     response::Response,
-    routing::{any, get, post},
+    routing::{MethodRouter, any, get, post},
 };
 use emulator_database::{
     FirestoreProject,
     reference::{Ref, RootRef},
 };
 use query_params::percent_decode_path_segment;
+use tower_http::cors::{AllowHeaders, AllowMethods, AllowOrigin, CorsLayer};
 
 use crate::error::{RestBytes, RestError, Result, method_not_allowed_fallback};
 
@@ -43,18 +44,23 @@ pub(crate) fn router() -> Router<&'static FirestoreProject> {
         )
         .route(
             "/{project_id}/databases/{database_id}/documents:listCollectionIds",
-            post(dispatch_root_list_collection_ids)
-                .fallback(method_not_allowed_fallback("/v1/projects", "POST")),
+            root_verb("listCollectionIds"),
         )
         .route(
             "/{project_id}/databases/{database_id}/documents:runQuery",
-            post(dispatch_root_run_query)
-                .fallback(method_not_allowed_fallback("/v1/projects", "POST")),
+            root_verb("runQuery"),
         )
         .route(
             "/{project_id}/databases/{database_id}/documents:runAggregationQuery",
-            post(dispatch_root_run_aggregation_query)
-                .fallback(method_not_allowed_fallback("/v1/projects", "POST")),
+            root_verb("runAggregationQuery"),
+        )
+        .route(
+            "/{project_id}/databases/{database_id}/documents:batchGet",
+            root_verb("batchGet"),
+        )
+        .route(
+            "/{project_id}/databases/{database_id}/documents:commit",
+            root_verb("commit"),
         )
         .route(
             "/{project_id}/databases/{database_id}/documents/{*tail}",
@@ -62,6 +68,18 @@ pub(crate) fn router() -> Router<&'static FirestoreProject> {
         )
         .layer(DefaultBodyLimit::max(50 * 1024 * 1024))
         .fallback(documents::unmatched_projects_route)
+        .layer(cors())
+}
+
+/// Browsers may call the Firestore API from any origin, as on Cloud Firestore. The client SDK sends
+/// its requests with credentials, for which browsers accept no `*`. The `/emulator/v1` control
+/// plane has no CORS on purpose.
+fn cors() -> CorsLayer {
+    CorsLayer::new()
+        .allow_origin(AllowOrigin::mirror_request())
+        .allow_credentials(true)
+        .allow_methods(AllowMethods::mirror_request())
+        .allow_headers(AllowHeaders::mirror_request())
 }
 
 async fn dispatch_root_request(
@@ -87,47 +105,16 @@ async fn dispatch_documents_root(
     dispatch_root_request(project, None, method, uri, headers, &body).await
 }
 
-async fn dispatch_root_list_collection_ids(
-    State(project): State<&'static FirestoreProject>,
-    uri: Uri,
-    headers: HeaderMap,
-    RestBytes(body): RestBytes,
-) -> Result<Response> {
-    dispatch_root_request(
-        project,
-        Some("listCollectionIds"),
-        Method::POST,
-        uri,
-        headers,
-        &body,
+fn root_verb(verb: &'static str) -> MethodRouter<&'static FirestoreProject> {
+    post(
+        move |State(project): State<&'static FirestoreProject>,
+              uri: Uri,
+              headers: HeaderMap,
+              RestBytes(body): RestBytes| async move {
+            dispatch_root_request(project, Some(verb), Method::POST, uri, headers, &body).await
+        },
     )
-    .await
-}
-
-async fn dispatch_root_run_query(
-    State(project): State<&'static FirestoreProject>,
-    uri: Uri,
-    headers: HeaderMap,
-    RestBytes(body): RestBytes,
-) -> Result<Response> {
-    dispatch_root_request(project, Some("runQuery"), Method::POST, uri, headers, &body).await
-}
-
-async fn dispatch_root_run_aggregation_query(
-    State(project): State<&'static FirestoreProject>,
-    uri: Uri,
-    headers: HeaderMap,
-    RestBytes(body): RestBytes,
-) -> Result<Response> {
-    dispatch_root_request(
-        project,
-        Some("runAggregationQuery"),
-        Method::POST,
-        uri,
-        headers,
-        &body,
-    )
-    .await
+    .fallback(method_not_allowed_fallback("/v1/projects", "POST"))
 }
 
 async fn dispatch_documents_tail(

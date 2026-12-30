@@ -22,7 +22,7 @@ serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["rt"] }
 tokio-stream = { workspace = true, features = ["sync"] }
-tower-http = { workspace = true, features = ["set-header", "trace"] }
+tower-http = { workspace = true, features = ["cors", "set-header", "trace"] }
 tracing = { workspace = true }
 
 [lints]

@@ -6,6 +6,7 @@ mod list_and_collections;
 mod listeners;
 mod pipelines;
 mod properties;
+mod rest_batch_get_commit;
 mod snapshot;
 mod structured_query;
 mod transactions_mvcc;

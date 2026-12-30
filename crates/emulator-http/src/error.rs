@@ -186,19 +186,33 @@ impl IntoResponse for RestError {
     }
 }
 
-pub(crate) fn parse_json_body<T: DeserializeOwned>(headers: &HeaderMap, body: &[u8]) -> Result<T> {
-    let is_json = headers
+fn has_media_type(headers: &HeaderMap, media_type: &str) -> bool {
+    headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .and_then(|ct| ct.split(';').next())
-        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"));
+        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case(media_type))
+}
 
-    if !is_json {
+pub(crate) fn parse_json_body<T: DeserializeOwned>(headers: &HeaderMap, body: &[u8]) -> Result<T> {
+    if !has_media_type(headers, "application/json") {
         return Err(RestError::bad_request(
             "Content-Type must be application/json",
         ));
     }
+    parse_json(body)
+}
 
+/// Like [`parse_json_body`], but also accepts the `text/plain` that the web client SDK sends with
+/// its JSON bodies.
+pub(crate) fn parse_rpc_body<T: DeserializeOwned>(headers: &HeaderMap, body: &[u8]) -> Result<T> {
+    if has_media_type(headers, "text/plain") {
+        return parse_json(body);
+    }
+    parse_json_body(headers, body)
+}
+
+fn parse_json<T: DeserializeOwned>(body: &[u8]) -> Result<T> {
     serde_json::from_slice::<T>(body).map_err(|err| {
         tracing::debug!(
             error = %err,

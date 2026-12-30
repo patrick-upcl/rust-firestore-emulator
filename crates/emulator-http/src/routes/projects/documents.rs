@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 use axum::{
     Json,
@@ -16,9 +16,11 @@ use googleapis::{
     FieldMap,
     google::{
         firestore::v1::{
-            AggregationResult, ListCollectionIdsRequest, ListCollectionIdsResponse,
+            AggregationResult, BatchGetDocumentsRequest, BatchGetDocumentsResponse, CommitRequest,
+            CommitResponse, ListCollectionIdsRequest, ListCollectionIdsResponse,
             ListDocumentsResponse, RunAggregationQueryRequest, RunAggregationQueryResponse,
-            RunQueryRequest, RunQueryResponse, run_aggregation_query_request, run_query_request,
+            RunQueryRequest, RunQueryResponse, batch_get_documents_request,
+            batch_get_documents_response, run_aggregation_query_request, run_query_request,
             structured_aggregation_query,
         },
         protobuf::Timestamp,
@@ -28,11 +30,9 @@ use serde_json::json;
 use tracing::{Level, Span, instrument};
 
 use super::query_params::{DocumentQueryParams, percent_decode_path_segment};
-use crate::error::{RestError, Result, parse_json_body};
+use crate::error::{RestError, Result, parse_json_body, parse_rpc_body};
 
 const PHASE2_VERBS: &[&str] = &[
-    "commit",
-    "batchGet",
     "batchWrite",
     "beginTransaction",
     "rollback",
@@ -62,6 +62,10 @@ pub(super) async fn dispatch_documents(
         (Method::POST, parent @ (Ref::Root(_) | Ref::Document(_)), Some("runAggregationQuery")) => {
             handle_run_aggregation_query(&db, parent, headers, body).await
         }
+        (Method::POST, Ref::Root(_), Some("batchGet")) => {
+            handle_batch_get(&db, headers, body).await
+        }
+        (Method::POST, Ref::Root(_), Some("commit")) => handle_commit(&db, headers, body).await,
         (Method::POST, Ref::Document(_), Some(v)) if PHASE2_VERBS.contains(&v) => {
             Err(RestError::not_implemented(format!(
                 "Firestore REST custom verb :{v} is not implemented yet"
@@ -284,7 +288,7 @@ async fn handle_run_query(
     headers: &HeaderMap,
     body: &[u8],
 ) -> Result<Response> {
-    let req: RunQueryRequest = parse_json_body(headers, body)?;
+    let req: RunQueryRequest = parse_rpc_body(headers, body)?;
     validate_request_parent(&req.parent, &parent)?;
     let Some(run_query_request::QueryType::StructuredQuery(structured_query)) = req.query_type
     else {
@@ -347,7 +351,7 @@ async fn handle_run_aggregation_query(
     headers: &HeaderMap,
     body: &[u8],
 ) -> Result<Response> {
-    let req: RunAggregationQueryRequest = parse_json_body(headers, body)?;
+    let req: RunAggregationQueryRequest = parse_rpc_body(headers, body)?;
     validate_request_parent(&req.parent, &parent)?;
     let Some(run_aggregation_query_request::QueryType::StructuredAggregationQuery(agg_query)) =
         req.query_type
@@ -400,6 +404,97 @@ async fn handle_run_aggregation_query(
         explain_metrics: None,
     }];
     Ok(Json(response).into_response())
+}
+
+fn validate_request_database(req_database: &str, db: &FirestoreDatabase) -> Result<()> {
+    if !req_database.is_empty() && req_database != db.name.to_string() {
+        return Err(RestError::bad_request(
+            "request.database does not match target URL path",
+        ));
+    }
+    Ok(())
+}
+
+#[instrument(level = Level::DEBUG, skip_all, fields(count = tracing::field::Empty), err(level = Level::DEBUG))]
+async fn handle_batch_get(
+    db: &Arc<FirestoreDatabase>,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Result<Response> {
+    let req: BatchGetDocumentsRequest = parse_rpc_body(headers, body)?;
+    Span::current().record("count", req.documents.len());
+    validate_request_database(&req.database, db)?;
+    ensure_supported_query_options(false, req.request_options.is_some(), false)?;
+    let read_consistency = match req.consistency_selector {
+        None => ReadConsistency::Default,
+        Some(batch_get_documents_request::ConsistencySelector::ReadTime(ts)) => {
+            ReadConsistency::ReadTime(ts)
+        }
+        Some(batch_get_documents_request::ConsistencySelector::Transaction(id)) => {
+            ReadConsistency::Transaction(id.try_into()?)
+        }
+        Some(batch_get_documents_request::ConsistencySelector::NewTransaction(_)) => {
+            return Err(RestError::not_implemented(
+                "newTransaction over REST is not implemented",
+            ));
+        }
+    };
+    let projection = req.mask.map(Projection::try_from).transpose()?;
+    // The API elides duplicate names, which also bounds the size of the response.
+    let mut seen = HashSet::new();
+    let documents: Vec<DocumentRef> = req
+        .documents
+        .iter()
+        .filter(|name| seen.insert(*name))
+        .map(|name| {
+            let doc_ref: DocumentRef = name.parse()?;
+            if doc_ref.collection_ref.root_ref != db.name {
+                return Err(RestError::bad_request(format!(
+                    "document {doc_ref} does not belong to database {}",
+                    db.name
+                )));
+            }
+            Ok(doc_ref)
+        })
+        .collect::<Result<_>>()?;
+
+    let read_time = db.get_read_time(read_consistency).await?;
+    let mut responses = Vec::with_capacity(documents.len());
+    for name in documents {
+        use batch_get_documents_response::Result::{Found, Missing};
+        responses.push(BatchGetDocumentsResponse {
+            result:      Some(match db.get_doc(&name, read_consistency).await? {
+                Some(doc) => Found(projection.project(&doc)),
+                None => Missing(name.to_string()),
+            }),
+            read_time:   Some(read_time),
+            transaction: vec![],
+        });
+    }
+    Ok(Json(responses).into_response())
+}
+
+#[instrument(level = Level::DEBUG, skip_all, fields(count = tracing::field::Empty), err(level = Level::DEBUG))]
+async fn handle_commit(
+    db: &Arc<FirestoreDatabase>,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Result<Response> {
+    let req: CommitRequest = parse_rpc_body(headers, body)?;
+    Span::current().record("count", req.writes.len());
+    validate_request_database(&req.database, db)?;
+    ensure_supported_query_options(false, req.request_options.is_some(), false)?;
+    let transaction = if req.transaction.is_empty() {
+        None
+    } else {
+        Some(req.transaction.try_into()?)
+    };
+    let (commit_time, write_results) = db.commit(req.writes, transaction).await?;
+    Ok(Json(CommitResponse {
+        write_results,
+        commit_time: Some(commit_time),
+    })
+    .into_response())
 }
 
 pub(super) async fn unmatched_projects_route(method: Method, uri: Uri) -> Response {

@@ -1230,17 +1230,18 @@ async fn test_rest_custom_verbs_percent_encoded_colons_and_empty_prefixes() -> R
     expect_eq!(status, StatusCode::NOT_FOUND);
     expect_eq!(encoded_verb_agg["error"]["status"], "NOT_FOUND");
 
-    // 4. Root-only Phase-2 verbs (:commit) return 501 only on valid database/documents:commit, and
-    //    404 on subpaths or bogus paths; document-capable Phase-2 verbs return 501 on doc paths.
-    let (status, root_commit) = send_oneshot(
+    // 4. Root-only Phase-2 verbs (:rollback) return 501 only on valid database/documents:rollback,
+    //    and root-only verbs 404 on subpaths or bogus paths; document-capable Phase-2 verbs return
+    //    501 on doc paths.
+    let (status, root_rollback) = send_oneshot(
         &router,
         Method::POST,
-        &format!("{docs_root}:commit"),
+        &format!("{docs_root}:rollback"),
         Some(json!({})),
     )
     .await?;
     expect_eq!(status, StatusCode::NOT_IMPLEMENTED);
-    expect_eq!(root_commit["error"]["status"], "UNIMPLEMENTED");
+    expect_eq!(root_rollback["error"]["status"], "UNIMPLEMENTED");
 
     let (status, doc_commit) = send_oneshot(
         &router,
