@@ -60,7 +60,7 @@ async fn check(
 ) -> Result<Response> {
     let headers = request.headers();
     let is_owner = match headers.get(header::AUTHORIZATION) {
-        Some(_) => matches!(Caller::from_headers(headers)?, Caller::Owner),
+        Some(_) => matches!(caller(headers)?, Caller::Owner),
         // Server SDKs send no credentials to an emulator, but browsers always add one of these.
         None => !headers.contains_key(header::ORIGIN) && !headers.contains_key("sec-fetch-site"),
     };

@@ -1,5 +1,6 @@
 #![doc = include_str!("../README.md")]
 
+mod caller;
 mod compile;
 mod eval;
 mod parser;
@@ -9,6 +10,7 @@ mod request;
 mod tests;
 mod value;
 
+pub use caller::Caller;
 pub use request::{
     Documents, Filter, FilterOp, Lookup, LookupBudget, LookupResult, Method, Request, RequestPath,
     auth, document, query_resource,

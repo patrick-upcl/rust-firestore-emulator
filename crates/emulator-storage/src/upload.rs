@@ -4,6 +4,7 @@ use axum::{
     body::{Body, Bytes},
     http::{HeaderMap, StatusCode, header},
 };
+use emulator_rules::Caller;
 use serde_json::{Map, Value};
 use tokio::{sync::OwnedSemaphorePermit, time::Instant};
 use tokio_stream::StreamExt;
@@ -12,7 +13,6 @@ use crate::{
     Emulator,
     error::{Error, Result},
     object::MAX_METADATA,
-    rules::Caller,
 };
 
 /// The largest object that can be uploaded, in bytes.

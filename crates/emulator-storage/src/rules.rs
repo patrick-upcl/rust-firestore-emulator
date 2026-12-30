@@ -5,11 +5,10 @@ use std::{
     sync::Arc,
 };
 
-use axum::http::{HeaderMap, StatusCode, header};
-use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use emulator_rules::{
-    Lookup, LookupBudget, LookupResult, Method, Outcome, Path, Request, RequestPath, Ruleset,
-    Service, Value, auth,
+    Caller, Lookup, LookupBudget, LookupResult, Method, Outcome, Path, Request, RequestPath,
+    Ruleset, Service, Value,
 };
 use serde::Deserialize;
 use time::OffsetDateTime;
@@ -36,75 +35,15 @@ pub trait Firestore: Send + Sync + 'static {
     ) -> Pin<Box<dyn Future<Output = FirestoreResult> + Send + 'a>>;
 }
 
-/// Who sends a request.
-#[derive(Clone, Debug)]
-pub(crate) enum Caller {
-    /// Has full access.
-    Owner,
-    Client {
-        /// The `request.auth` variable.
-        auth:    Value,
-        project: Option<String>,
-    },
-}
-
-impl Caller {
-    /// Reads the `Authorization` header. The signature and expiry of a token are not checked.
-    pub(crate) fn from_headers(headers: &HeaderMap) -> Result<Self> {
-        let Some(credentials) = headers.get(header::AUTHORIZATION) else {
-            return Ok(Self::Client {
-                auth:    Value::Null,
-                project: None,
-            });
-        };
-        let token = credentials.to_str().ok().and_then(|credentials| {
-            let (scheme, token) = credentials.split_once(' ')?;
-            let known = ["Firebase", "Bearer"]
-                .iter()
-                .any(|s| scheme.eq_ignore_ascii_case(s));
-            known.then_some(token.trim())
-        });
-        if token == Some("owner") {
-            return Ok(Self::Owner);
-        }
-        token.and_then(Self::from_token).ok_or_else(|| {
-            Error::new(
-                StatusCode::UNAUTHORIZED,
-                "The Authorization header holds neither 'owner' nor a Firebase ID token.",
-            )
-        })
-    }
-
-    fn from_token(token: &str) -> Option<Self> {
-        let mut parts = token.split('.');
-        let (Some(_), Some(payload), Some(_), None) =
-            (parts.next(), parts.next(), parts.next(), parts.next())
-        else {
-            return None;
-        };
-        let payload = BASE64_URL_SAFE_NO_PAD.decode(payload).ok()?;
-        let payload: serde_json::Value = serde_json::from_slice(&payload).ok()?;
-        let claim = |name| payload.get(name)?.as_str().filter(|text| !text.is_empty());
-        Some(Self::Client {
-            auth:    auth(claim("sub")?, json_value(&payload)),
-            project: claim("aud").map(str::to_owned),
-        })
-    }
-}
-
-fn json_value(json: &serde_json::Value) -> Value {
-    match json {
-        serde_json::Value::Null => Value::Null,
-        serde_json::Value::Bool(value) => Value::Bool(*value),
-        serde_json::Value::Number(value) => match value.as_i64() {
-            Some(value) => Value::Int(value),
-            None => value.as_f64().map_or(Value::Null, Value::Float),
-        },
-        serde_json::Value::String(value) => value.as_str().into(),
-        serde_json::Value::Array(items) => Value::list(items.iter().map(json_value)),
-        serde_json::Value::Object(entries) => {
-            Value::map(entries.iter().map(|(k, v)| (k.as_str(), json_value(v))))
-        }
+/// Reads the credentials of a request.
+pub(crate) fn caller(headers: &HeaderMap) -> Result<Caller> {
+    let header = headers.get(header::AUTHORIZATION);
+    match Caller::from_authorization(header.map(HeaderValue::as_bytes)) {
+        Caller::Unknown => Err(Error::new(
+            StatusCode::UNAUTHORIZED,
+            "The Authorization header holds neither 'owner' nor a Firebase ID token.",
+        )),
+        caller => Ok(caller),
     }
 }
 
@@ -210,14 +149,16 @@ pub(crate) struct Operation<'a> {
 impl Emulator {
     /// Fails unless the rules allow the operation.
     pub(crate) async fn authorize(&self, caller: &Caller, operation: Operation<'_>) -> Result<()> {
-        let Caller::Client { auth, project } = caller else {
-            return Ok(());
-        };
         let denied = |reason: &str| {
             Error::new(
                 StatusCode::FORBIDDEN,
                 format!("Permission denied: {reason}"),
             )
+        };
+        let (auth, project) = match caller {
+            Caller::Owner => return Ok(()),
+            Caller::Client { auth, project } => (auth, project),
+            Caller::Unknown => return Err(denied("unknown credentials.")),
         };
         let ruleset = self.rules().for_bucket(operation.bucket);
         let ruleset = ruleset.ok_or_else(|| {

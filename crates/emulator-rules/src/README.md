@@ -8,6 +8,7 @@ Implements the rules language in three steps: `parser.rs` turns text into a synt
 - `[lib.rs:Ruleset::evaluate]` — `pub fn evaluate(&self, request: &Request, documents: &dyn Documents, budget: &mut LookupBudget) -> Outcome`: `Outcome::Decided(Decision { allowed, reason })`, or `Outcome::NeedsDocument(Lookup)` when `documents` answered `LookupResult::Pending`.
 - `[request.rs:Request]` with `[request.rs:RequestPath]` (`exact`, `collection`, `collection_group`) and the value builders `[request.rs:auth]`, `[request.rs:document]` and `[request.rs:query_resource]`.
 - `[request.rs:LookupBudget]` — `single_document` (10 lookups), `multi_document` (10 per operation, 20 per request) and `storage` (2). One budget serves all operations of a client request.
+- `[caller.rs:Caller]` — `Owner`, `Client { auth, project }` or `Unknown`, from an `Authorization` header. The only decoder of tokens.
 - `[value.rs:Value]` — every type of the language. A Firestore reference is a `Path`.
 
 ## Invariants

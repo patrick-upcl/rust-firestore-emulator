@@ -16,7 +16,7 @@ use axum::{
     routing::{get, post, put},
 };
 use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
-use emulator_rules::Method;
+use emulator_rules::{Caller, Method};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use time::OffsetDateTime;
@@ -29,7 +29,7 @@ use tower_http::{
 use crate::{
     error::{Error, Result},
     object::{Object, UserMetadata, checksums},
-    rules::{Caller, Operation, Rules},
+    rules::{Operation, Rules, caller},
     store::Store,
     upload::{
         MAX_OBJECT, MAX_PENDING, Session, Sessions, Upload, default_content_type, parse_metadata,
@@ -128,7 +128,7 @@ async fn list_objects(
     Query(all_params): Query<HashMap<String, String>>,
     headers: HeaderMap,
 ) -> Result<Json<Value>> {
-    let caller = Caller::from_headers(&headers)?;
+    let caller = caller(&headers)?;
     let start = match params.page_token.as_deref() {
         None | Some("") => String::new(),
         Some(token) => BASE64_URL_SAFE_NO_PAD
@@ -182,7 +182,7 @@ async fn get_object(
     Query(params): Query<HashMap<String, String>>,
     headers: HeaderMap,
 ) -> Result<Response> {
-    let caller = Caller::from_headers(&headers)?;
+    let caller = caller(&headers)?;
     let object = emulator.store().get(&bucket, &name).cloned();
     let media = params.get("alt").is_some_and(|alt| alt == "media");
     let has_token = media
@@ -278,7 +278,7 @@ async fn update_object(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<Value>> {
-    let caller = Caller::from_headers(&headers)?;
+    let caller = caller(&headers)?;
     let patch = parse_metadata(&body)?;
     // The same answer whether or not the object exists.
     UserMetadata::default().patch(&patch)?;
@@ -305,7 +305,7 @@ async fn delete_object(
     Query(params): Query<HashMap<String, String>>,
     headers: HeaderMap,
 ) -> Result<StatusCode> {
-    let caller = Caller::from_headers(&headers)?;
+    let caller = caller(&headers)?;
     let mut existed = false;
     emulator
         .change(&caller, &bucket, &name, &params, |current| {
@@ -360,7 +360,7 @@ async fn upload_object(
         return emulator.continue_upload(&id, &headers, body).await;
     }
 
-    let caller = Caller::from_headers(&headers)?;
+    let caller = caller(&headers)?;
     check_bucket(&bucket)?;
     let upload = |metadata| {
         let name = match (params.name, &metadata) {

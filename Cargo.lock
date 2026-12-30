@@ -504,6 +504,7 @@ dependencies = [
  "proptest",
  "regex",
  "rstest",
+ "serde_json",
  "thiserror",
  "time",
  "tracing",
