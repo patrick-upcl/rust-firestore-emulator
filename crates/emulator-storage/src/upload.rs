@@ -12,6 +12,7 @@ use crate::{
     Emulator,
     error::{Error, Result},
     object::MAX_METADATA,
+    rules::Caller,
 };
 
 /// The largest object that can be uploaded, in bytes.
@@ -26,6 +27,8 @@ const BODY_IDLE: Duration = Duration::from_secs(60);
 /// What an upload will create, once its bytes have arrived.
 #[derive(Debug)]
 pub(crate) struct Upload {
+    /// Whoever started the upload; later requests only need its URL.
+    pub(crate) caller:   Caller,
     pub(crate) bucket:   String,
     pub(crate) name:     String,
     pub(crate) metadata: Map<String, Value>,

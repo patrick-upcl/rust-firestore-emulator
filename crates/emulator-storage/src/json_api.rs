@@ -1,12 +1,9 @@
 //! The part of the Cloud Storage JSON API that server SDKs need for objects. Most requests only
 //! differ from `/v0` in their URL, so they go to the same handlers.
 
-use std::collections::HashMap;
-
 use axum::{
     extract::Request,
     middleware::{Next, from_fn_with_state},
-    routing::put,
 };
 
 use super::*;
@@ -53,14 +50,30 @@ pub(super) async fn not_implemented(method: axum::http::Method, uri: Uri) -> Err
     Error::not_implemented(format!("{method} {}", uri.path()))
 }
 
-/// Refuses what the handlers would ignore.
+/// Makes the caller the owner or refuses it, and refuses what the handlers would ignore.
 async fn check(
     State(emulator): Shared,
     Path(path): Path<HashMap<String, String>>,
     Query(params): Query<HashMap<String, String>>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Result<Response> {
+    let headers = request.headers();
+    let is_owner = match headers.get(header::AUTHORIZATION) {
+        Some(_) => matches!(Caller::from_headers(headers)?, Caller::Owner),
+        // Server SDKs send no credentials to an emulator, but browsers always add one of these.
+        None => !headers.contains_key(header::ORIGIN) && !headers.contains_key("sec-fetch-site"),
+    };
+    if !is_owner {
+        return Err(Error::new(
+            StatusCode::FORBIDDEN,
+            "Permission denied: only server SDKs may use this API, because rules do not apply to \
+             it. Clients use '/v0'.",
+        ));
+    }
+    let owner = HeaderValue::from_static("Bearer owner");
+    request.headers_mut().insert(header::AUTHORIZATION, owner);
+
     if let Some(param) = params.keys().find(|p| !PARAMS.contains(&p.as_str())) {
         return Err(Error::not_implemented(format!("the parameter '{param}'")));
     }
@@ -80,9 +93,12 @@ async fn list(
     state: Shared,
     Path(bucket): Path<String>,
     params: Query<ListParams>,
+    all_params: Query<HashMap<String, String>>,
+    headers: HeaderMap,
 ) -> Result<Json<Value>> {
     let emulator = Arc::clone(&state);
-    let Json(mut page) = list_objects(state, Path(bucket.clone()), params).await?;
+    let path = Path(bucket.clone());
+    let Json(mut page) = list_objects(state, path, params, all_params, headers).await?;
     let store = emulator.store();
     if let Some(items) = page["items"].as_array_mut() {
         *items = items

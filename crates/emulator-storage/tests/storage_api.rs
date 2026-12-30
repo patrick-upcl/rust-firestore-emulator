@@ -4,81 +4,20 @@ use std::time::Duration;
 
 use axum::{
     Router,
-    body::{Body, Bytes, to_bytes},
-    http::{HeaderMap, Method, Request, StatusCode},
+    body::{Body, Bytes},
+    http::{Method, StatusCode},
 };
+use common::{MULTIPART, Reply, get, multipart, put, router, send};
 use googletest::prelude::*;
 use rstest::rstest;
 use serde_json::{Value, json};
-use tower::ServiceExt;
 
-struct Reply {
-    status:  StatusCode,
-    headers: HeaderMap,
-    body:    Bytes,
-}
-
-impl Reply {
-    fn json(&self) -> Value {
-        serde_json::from_slice(&self.body).expect("a JSON body")
-    }
-
-    fn header(&self, name: &str) -> &str {
-        self.headers.get(name).map_or("", |v| v.to_str().unwrap())
-    }
-}
-
-async fn send(
-    router: &Router,
-    method: Method,
-    uri: &str,
-    headers: &[(&str, &str)],
-    body: impl Into<Body>,
-) -> Reply {
-    let mut request = Request::builder()
-        .method(method)
-        .uri(uri)
-        .header("host", "storage.test:9199");
-    for (name, value) in headers {
-        request = request.header(*name, *value);
-    }
-    let request = request.body(body.into()).unwrap();
-    let response = router.clone().oneshot(request).await.unwrap();
-    let (parts, body) = response.into_parts();
-    Reply {
-        status:  parts.status,
-        headers: parts.headers,
-        body:    to_bytes(body, usize::MAX).await.unwrap(),
-    }
-}
-
-async fn get(router: &Router, uri: &str) -> Reply {
-    send(router, Method::GET, uri, &[], Body::empty()).await
-}
-
-const MULTIPART: [(&str, &str); 2] = [
-    ("x-goog-upload-protocol", "multipart"),
-    ("content-type", "multipart/related; boundary=b42"),
-];
-
-fn multipart(metadata: &Value, data: &str) -> String {
-    format!(
-        "--b42\r\nContent-Type: application/json; \
-         charset=utf-8\r\n\r\n{metadata}\r\n--b42\r\nContent-Type: \
-         text/plain\r\n\r\n{data}\r\n--b42--"
-    )
-}
-
-async fn put(router: &Router, name: &str, data: &str) -> Reply {
-    let uri = format!("/v0/b/bucket/o?name={name}");
-    let body = multipart(&json!({}), data);
-    send(router, Method::POST, &uri, &MULTIPART, body).await
-}
+mod common;
 
 #[gtest]
 #[tokio::test]
 async fn multipart_upload_returns_and_stores_metadata() {
-    let router = emulator_storage::router();
+    let router = router();
     let metadata = json!({
         "name": "a/b c.txt",
         "contentType": "text/css",
@@ -124,7 +63,7 @@ async fn multipart_upload_returns_and_stores_metadata() {
 #[gtest]
 #[tokio::test]
 async fn multipart_upload_keeps_data_that_looks_like_a_boundary() {
-    let router = emulator_storage::router();
+    let router = router();
     let data = "\r\n--b42\r\n\r\n--b42--\r\n";
     expect_eq!(put(&router, "x", data).await.status, StatusCode::OK);
     let media = get(&router, "/v0/b/bucket/o/x?alt=media").await;
@@ -150,7 +89,7 @@ async fn multipart_upload_keeps_data_that_looks_like_a_boundary() {
 #[case::unknown_protocol(&[], "data")]
 #[tokio::test]
 async fn invalid_uploads_are_refused(#[case] headers: &[(&str, &str)], #[case] body: &'static str) {
-    let router = emulator_storage::router();
+    let router = router();
     let uri = "/v0/b/bucket/o?name=x";
     let reply = send(&router, Method::POST, uri, headers, body).await;
     assert_eq!(reply.status, StatusCode::BAD_REQUEST);
@@ -168,7 +107,7 @@ async fn invalid_uploads_are_refused(#[case] headers: &[(&str, &str)], #[case] b
 #[case("a%0Ab")]
 #[tokio::test]
 async fn unsupported_names_are_refused(#[case] name: &str) {
-    let reply = put(&emulator_storage::router(), name, "x").await;
+    let reply = put(&router(), name, "x").await;
     assert_eq!(reply.status, StatusCode::BAD_REQUEST);
 }
 
@@ -198,7 +137,7 @@ async fn start(router: &Router) -> String {
 #[gtest]
 #[tokio::test]
 async fn resumable_upload_stores_nothing_before_it_is_finalized() {
-    let router = emulator_storage::router();
+    let router = router();
     let url = start(&router).await;
     let post = |command, offset, body: &'static str| {
         let (router, url) = (router.clone(), url.clone());
@@ -235,7 +174,7 @@ async fn resumable_upload_stores_nothing_before_it_is_finalized() {
 #[gtest]
 #[tokio::test]
 async fn resumable_upload_can_be_finalized_without_data_and_cancelled() {
-    let router = emulator_storage::router();
+    let router = router();
     let url = start(&router).await;
     let headers = [(CHUNK, "finalize"), (OFFSET, "0")];
     let reply = send(&router, Method::POST, &url, &headers, "ignored").await;
@@ -251,7 +190,7 @@ async fn resumable_upload_can_be_finalized_without_data_and_cancelled() {
 #[gtest]
 #[tokio::test(start_paused = true)]
 async fn abandoned_uploads_are_forgotten() {
-    let router = emulator_storage::router();
+    let router = router();
     let url = start(&router).await;
 
     let silent = Body::from_stream(tokio_stream::pending::<std::io::Result<Bytes>>());
@@ -267,7 +206,7 @@ async fn abandoned_uploads_are_forgotten() {
 #[gtest]
 #[tokio::test]
 async fn too_many_uploads_drop_the_oldest() {
-    let router = emulator_storage::router();
+    let router = router();
     let oldest = start(&router).await;
     for _ in 0..1000 {
         start(&router).await;
@@ -279,7 +218,7 @@ async fn too_many_uploads_drop_the_oldest() {
 #[gtest]
 #[tokio::test]
 async fn update_merges_metadata_and_null_removes_it() {
-    let router = emulator_storage::router();
+    let router = router();
     let created = put(&router, "x", "data").await.json();
     let patch = |body: Value| {
         let router = router.clone();
@@ -310,7 +249,7 @@ async fn update_merges_metadata_and_null_removes_it() {
 #[gtest]
 #[tokio::test]
 async fn overwriting_starts_a_new_generation() {
-    let router = emulator_storage::router();
+    let router = router();
     let first = put(&router, "x", "same").await.json();
     let second = put(&router, "x", "same").await.json();
     expect_eq!(first["md5Hash"], second["md5Hash"]);
@@ -336,7 +275,7 @@ async fn ranges(
     #[case] body: &str,
     #[case] content_range: &str,
 ) {
-    let router = emulator_storage::router();
+    let router = router();
     put(&router, "x", "0123456789").await;
     let uri = "/v0/b/bucket/o/x?alt=media";
     let reply = send(&router, Method::GET, uri, &[("range", range)], "").await;
@@ -348,7 +287,7 @@ async fn ranges(
 #[gtest]
 #[tokio::test]
 async fn empty_objects_ignore_ranges_and_bad_header_values_are_left_out() {
-    let router = emulator_storage::router();
+    let router = router();
     put(&router, "x", "").await;
     let patch = json!({ "contentDisposition": "a\nb" }).to_string();
     let reply = send(&router, Method::PATCH, "/v0/b/bucket/o/x", &[], patch).await;
@@ -362,7 +301,7 @@ async fn empty_objects_ignore_ranges_and_bad_header_values_are_left_out() {
 #[gtest]
 #[tokio::test]
 async fn list_folds_folders_and_pages() {
-    let router = emulator_storage::router();
+    let router = router();
     for name in ["a", "dir/1", "dir/2", "dir/sub/3", "dir/sub/4", "dir0", "z"] {
         put(&router, name, "x").await;
     }
@@ -417,7 +356,7 @@ async fn list_folds_folders_and_pages() {
 #[gtest]
 #[tokio::test]
 async fn delete_and_reset() {
-    let router = emulator_storage::router();
+    let router = router();
     put(&router, "x", "1").await;
     put(&router, "y", "2").await;
     let delete = async || {
@@ -437,7 +376,7 @@ async fn delete_and_reset() {
 #[gtest]
 #[tokio::test]
 async fn cors_allows_credentials_and_exposes_upload_headers() {
-    let router = emulator_storage::router();
+    let router = router();
     let headers = [
         ("origin", "http://localhost:3000"),
         ("access-control-request-method", "POST"),
@@ -485,7 +424,7 @@ async fn start_upload(router: &Router, name: &str) -> String {
 #[case::python_downloads("/download/storage/v1")]
 #[tokio::test]
 async fn server_sdks_work_with_objects(#[case] prefix: &str) {
-    let router = emulator_storage::router();
+    let router = router();
     let metadata = json!({ "name": "a/b", "metadata": { "k": "v" }, "crc32c": "4waSgw==" });
     let reply = send(
         &router,
@@ -531,7 +470,7 @@ async fn server_sdks_work_with_objects(#[case] prefix: &str) {
 #[gtest]
 #[tokio::test]
 async fn server_sdks_upload_in_chunks() {
-    let router = emulator_storage::router();
+    let router = router();
     let url = start_upload(&router, "x").await;
     let none = upload_range(&router, &url, "bytes */9", "").await;
     expect_eq!(none.status, StatusCode::PERMANENT_REDIRECT);
@@ -562,7 +501,7 @@ async fn server_sdks_upload_in_one_request(
     #[case] body: &'static str,
     #[case] size: &str,
 ) {
-    let router = emulator_storage::router();
+    let router = router();
     let url = start_upload(&router, "x").await;
     let done = upload_range(&router, &url, range, body).await;
     assert_eq!(done.status, StatusCode::OK);
@@ -611,7 +550,7 @@ async fn the_rest_of_the_json_api_is_not_implemented(
     #[case] body: &'static str,
     #[case] what: &str,
 ) {
-    let router = emulator_storage::router();
+    let router = router();
     put(&router, "x", "data").await;
     let reply = send(&router, method, uri, &[], body).await;
     assert_eq!(reply.status, StatusCode::NOT_IMPLEMENTED);

@@ -2,6 +2,7 @@
 #![cfg_attr(test, allow(unused_crate_dependencies))]
 
 use std::{
+    collections::HashMap,
     ops::Range,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
@@ -12,9 +13,10 @@ use axum::{
     extract::{Path, Query, State},
     http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, put},
 };
 use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
+use emulator_rules::Method;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use time::OffsetDateTime;
@@ -27,6 +29,7 @@ use tower_http::{
 use crate::{
     error::{Error, Result},
     object::{Object, UserMetadata, checksums},
+    rules::{Caller, Operation, Rules},
     store::Store,
     upload::{
         MAX_OBJECT, MAX_PENDING, Session, Sessions, Upload, default_content_type, parse_metadata,
@@ -37,8 +40,11 @@ use crate::{
 mod error;
 mod json_api;
 mod object;
+mod rules;
 mod store;
 mod upload;
+
+pub use rules::{Firestore, FirestoreResult};
 
 const UPLOAD_COMMAND: HeaderName = HeaderName::from_static("x-goog-upload-command");
 const UPLOAD_OFFSET: HeaderName = HeaderName::from_static("x-goog-upload-offset");
@@ -54,22 +60,26 @@ const UPLOAD_CONTENT_TYPE: HeaderName =
 /// The page size of Cloud Storage for Firebase, and the most a client can ask for.
 const MAX_RESULTS: usize = 1000;
 
-#[derive(Debug)]
 struct Emulator {
-    store:    Mutex<Store>,
-    sessions: Mutex<Sessions>,
+    firestore: Box<dyn Firestore>,
+    rules:     Mutex<Rules>,
+    store:     Mutex<Store>,
+    sessions:  Mutex<Sessions>,
     /// One permit for every byte that unfinished uploads may still hold.
-    pending:  Arc<Semaphore>,
+    pending:   Arc<Semaphore>,
 }
 
 type Shared = State<Arc<Emulator>>;
 
-/// Builds the HTTP service, with its own empty set of buckets.
-pub fn router() -> Router {
+/// Builds the HTTP service, with its own empty set of buckets and without rules. Rules read other
+/// documents from `firestore`.
+pub fn router(firestore: impl Firestore) -> Router {
     let emulator = Arc::new(Emulator {
-        store:    Mutex::default(),
-        sessions: Mutex::default(),
-        pending:  Arc::new(Semaphore::new(MAX_PENDING)),
+        firestore: Box::new(firestore),
+        rules:     Mutex::default(),
+        store:     Mutex::default(),
+        sessions:  Mutex::default(),
+        pending:   Arc::new(Semaphore::new(MAX_PENDING)),
     });
     Router::new()
         .route("/v0/b/{bucket}/o", get(list_objects).post(upload_object))
@@ -78,6 +88,7 @@ pub fn router() -> Router {
             get(get_object).patch(update_object).delete(delete_object),
         )
         .route("/internal/reset", post(reset))
+        .route("/internal/setRules", put(set_rules))
         .merge(json_api::router(&emulator))
         .fallback(json_api::not_implemented)
         .with_state(emulator)
@@ -114,7 +125,10 @@ async fn list_objects(
     State(emulator): Shared,
     Path(bucket): Path<String>,
     Query(params): Query<ListParams>,
+    Query(all_params): Query<HashMap<String, String>>,
+    headers: HeaderMap,
 ) -> Result<Json<Value>> {
+    let caller = Caller::from_headers(&headers)?;
     let start = match params.page_token.as_deref() {
         None | Some("") => String::new(),
         Some(token) => BASE64_URL_SAFE_NO_PAD
@@ -123,6 +137,23 @@ async fn list_objects(
             .and_then(|name| String::from_utf8(name).ok())
             .ok_or_else(|| Error::bad_request("Invalid pageToken."))?,
     };
+    if !matches!(caller, Caller::Owner) && params.delimiter.as_deref() != Some("/") {
+        return Err(Error::new(
+            StatusCode::FORBIDDEN,
+            "Permission denied: rules decide about one folder, so a listing needs 'delimiter=/'.",
+        ));
+    }
+    // A prefix that ends inside a name can also match its neighbours, so all of the folder counts.
+    let folder = params.prefix.rsplit_once('/').map_or("", |(path, _)| path);
+    let operation = Operation {
+        method: Method::List,
+        bucket: &bucket,
+        path: folder,
+        resource: None,
+        new_resource: None,
+        params: &all_params,
+    };
+    emulator.authorize(&caller, operation).await?;
     let page = emulator.store().list(
         &bucket,
         &params.prefix,
@@ -145,23 +176,32 @@ async fn list_objects(
     Ok(Json(body))
 }
 
-#[derive(Debug, Deserialize)]
-struct GetParams {
-    alt: Option<String>,
-}
-
 async fn get_object(
     State(emulator): Shared,
     Path((bucket, name)): Path<(String, String)>,
-    Query(params): Query<GetParams>,
+    Query(params): Query<HashMap<String, String>>,
     headers: HeaderMap,
 ) -> Result<Response> {
-    let object = emulator
-        .store()
-        .get(&bucket, &name)
-        .cloned()
-        .ok_or_else(Error::not_found)?;
-    if params.alt.as_deref() == Some("media") {
+    let caller = Caller::from_headers(&headers)?;
+    let object = emulator.store().get(&bucket, &name).cloned();
+    let media = params.get("alt").is_some_and(|alt| alt == "media");
+    let has_token = media
+        && object
+            .as_ref()
+            .is_some_and(|object| params.get("token") == Some(&object.download_token));
+    if !has_token {
+        let operation = Operation {
+            method: Method::Get,
+            bucket: &bucket,
+            path: &name,
+            resource: object.as_ref(),
+            new_resource: None,
+            params: &params,
+        };
+        emulator.authorize(&caller, operation).await?;
+    }
+    let object = object.ok_or_else(Error::not_found)?;
+    if media {
         Ok(download(&object, headers.get(header::RANGE)))
     } else {
         Ok(Json(object.to_json()).into_response())
@@ -234,30 +274,65 @@ fn parse_range(value: &str, size: usize) -> Option<Range<usize>> {
 async fn update_object(
     State(emulator): Shared,
     Path((bucket, name)): Path<(String, String)>,
+    Query(params): Query<HashMap<String, String>>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<Value>> {
+    let caller = Caller::from_headers(&headers)?;
     let patch = parse_metadata(&body)?;
-    let mut store = emulator.store();
-    let object = store.get_mut(&bucket, &name).ok_or_else(Error::not_found)?;
-    let mut user = object.user.clone();
-    user.patch(&patch)?;
-    object.user = user;
-    object.metageneration += 1;
-    object.updated = OffsetDateTime::now_utc();
-    Ok(Json(object.to_json()))
+    // The same answer whether or not the object exists.
+    UserMetadata::default().patch(&patch)?;
+    let updated = emulator
+        .change(&caller, &bucket, &name, &params, |current| {
+            let Some(current) = current else {
+                return Ok((&[Method::Update], None));
+            };
+            let mut object = current.clone();
+            object.user.patch(&patch)?;
+            object.metageneration += 1;
+            object.updated = OffsetDateTime::now_utc();
+            Ok((&[Method::Update], Some(object)))
+        })
+        .await?;
+    updated
+        .map(|object| Json(object.to_json()))
+        .ok_or_else(Error::not_found)
 }
 
 async fn delete_object(
     State(emulator): Shared,
     Path((bucket, name)): Path<(String, String)>,
+    Query(params): Query<HashMap<String, String>>,
+    headers: HeaderMap,
 ) -> Result<StatusCode> {
-    match emulator.store().remove(&bucket, &name) {
-        Some(_) => Ok(StatusCode::NO_CONTENT),
-        None => Err(Error::not_found()),
+    let caller = Caller::from_headers(&headers)?;
+    let mut existed = false;
+    emulator
+        .change(&caller, &bucket, &name, &params, |current| {
+            existed = current.is_some();
+            Ok((&[Method::Delete], None))
+        })
+        .await?;
+    if existed {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(Error::not_found())
     }
 }
 
-/// Empties every bucket.
+/// Replaces all loaded rules.
+async fn set_rules(State(emulator): Shared, body: Bytes) -> Response {
+    let (status, message) = match Rules::load(&body) {
+        Ok(rules) => {
+            *emulator.rules() = rules;
+            (StatusCode::OK, "Rules updated successfully".to_owned())
+        }
+        Err(message) => (StatusCode::BAD_REQUEST, message),
+    };
+    (status, Json(json!({ "message": message }))).into_response()
+}
+
+/// Empties every bucket and keeps the rules.
 async fn reset(State(emulator): Shared) -> Json<Value> {
     emulator.sessions().clear();
     emulator.store().clear();
@@ -285,6 +360,7 @@ async fn upload_object(
         return emulator.continue_upload(&id, &headers, body).await;
     }
 
+    let caller = Caller::from_headers(&headers)?;
     check_bucket(&bucket)?;
     let upload = |metadata| {
         let name = match (params.name, &metadata) {
@@ -296,6 +372,7 @@ async fn upload_object(
         };
         check_name(&name)?;
         Ok(Upload {
+            caller,
             bucket: bucket.clone(),
             name,
             metadata,
@@ -340,6 +417,10 @@ async fn upload_object(
 }
 
 impl Emulator {
+    fn rules(&self) -> MutexGuard<'_, Rules> {
+        self.rules.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn store(&self) -> MutexGuard<'_, Store> {
         self.store.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -434,6 +515,7 @@ impl Emulator {
         let mut user = UserMetadata::default();
         user.patch(&upload.metadata)?;
         let now = OffsetDateTime::now_utc();
+        let generation = self.store().next_generation(now);
         let object = Object {
             bucket: upload.bucket,
             name: upload.name,
@@ -441,14 +523,68 @@ impl Emulator {
             user,
             md5_hash,
             crc32c,
-            generation: self.store().next_generation(now),
+            generation,
             metageneration: 1,
             time_created: now,
             updated: now,
             download_token: random_token()?,
         };
-        self.store().insert(object.clone());
+        let params = HashMap::from([("name".to_owned(), object.name.clone())]);
+        self.change(
+            &upload.caller,
+            &object.bucket,
+            &object.name,
+            &params,
+            |current| {
+                // The documentation calls every upload a `create`, while production is reported to
+                // check an overwrite as `update`: <https://firebase.google.com/docs/storage/security/core-syntax#granular_operations>.
+                let methods: &[Method] = match current {
+                    None => &[Method::Create],
+                    Some(_) => &[Method::Create, Method::Update],
+                };
+                Ok((methods, Some(object.clone())))
+            },
+        )
+        .await?;
         Ok(object)
+    }
+
+    /// Replaces an object with what `decide` returns for the current one, or removes it. The rules
+    /// must allow each of the returned methods.
+    async fn change<'m>(
+        &self,
+        caller: &Caller,
+        bucket: &str,
+        name: &str,
+        params: &HashMap<String, String>,
+        mut decide: impl FnMut(Option<&Object>) -> Result<(&'m [Method], Option<Object>)>,
+    ) -> Result<Option<Object>> {
+        let version = |object: Option<&Object>| object.map(|o| (o.generation, o.metageneration));
+        loop {
+            let current = self.store().get(bucket, name).cloned();
+            let (methods, new) = decide(current.as_ref())?;
+            for &method in methods {
+                let operation = Operation {
+                    method,
+                    bucket,
+                    path: name,
+                    resource: current.as_ref(),
+                    new_resource: new.as_ref(),
+                    params,
+                };
+                self.authorize(caller, operation).await?;
+            }
+            let mut store = self.store();
+            // The rules saw `current`, so decide again when it is no longer what is stored.
+            if version(store.get(bucket, name)) != version(current.as_ref()) {
+                continue;
+            }
+            match &new {
+                Some(object) => store.insert(object.clone()),
+                None => store.remove(bucket, name),
+            }
+            return Ok(new);
+        }
     }
 }
 

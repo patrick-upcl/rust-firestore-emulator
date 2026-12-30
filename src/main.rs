@@ -307,7 +307,7 @@ async fn main() -> Result<(), CliError> {
     let storage_shutdown = shutdown_signal()?;
     let storage = async {
         match storage_listener {
-            Some(listener) => run_storage(listener, storage_shutdown).await,
+            Some(listener) => run_storage(project, listener, storage_shutdown).await,
             None => Ok(()),
         }
     };

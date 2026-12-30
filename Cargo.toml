@@ -40,6 +40,7 @@ dhat = "0.3"
 emulator-database = { path = "crates/emulator-database" }
 emulator-grpc = { path = "crates/emulator-grpc" }
 emulator-http = { path = "crates/emulator-http", default-features = false }
+emulator-rules = { path = "crates/emulator-rules" }
 emulator-storage = { path = "crates/emulator-storage" }
 emulator-tracing = { path = "crates/emulator-tracing" }
 futures-util = { version = "0.3.34", default-features = false, features = ["alloc", "async-await"] }
@@ -96,20 +97,22 @@ clap = { workspace = true, features = ["derive", "env"] }
 emulator-database = { workspace = true }
 emulator-grpc = { workspace = true }
 emulator-http = { workspace = true }
+emulator-rules = { workspace = true }
 emulator-storage = { workspace = true }
 emulator-tracing = { workspace = true }
 futures-util = { workspace = true }
+googleapis = { workspace = true }
 http = { workspace = true }
 http-body = { workspace = true }
 hyper = { workspace = true, features = ["http1", "http2", "server"] }
 hyper-util = { workspace = true, features = ["http1", "http2", "server-auto", "server-graceful", "service", "tokio"] }
+time = { workspace = true }
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tonic = { workspace = true, features = ["router"] }
 tower = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
-googleapis = { workspace = true }
 http-body-util = { workspace = true }
 hyper = { workspace = true, features = ["client", "http1"] }
 serde_json = { workspace = true }

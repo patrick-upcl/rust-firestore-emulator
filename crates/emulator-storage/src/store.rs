@@ -25,10 +25,6 @@ impl Store {
         self.buckets.get(bucket)?.get(name)
     }
 
-    pub(crate) fn get_mut(&mut self, bucket: &str, name: &str) -> Option<&mut Object> {
-        self.buckets.get_mut(bucket)?.get_mut(name)
-    }
-
     pub(crate) fn insert(&mut self, object: Object) {
         self.buckets
             .entry(object.bucket.clone())
@@ -36,13 +32,13 @@ impl Store {
             .insert(object.name.clone(), object);
     }
 
-    pub(crate) fn remove(&mut self, bucket: &str, name: &str) -> Option<Object> {
-        let objects = self.buckets.get_mut(bucket)?;
-        let removed = objects.remove(name);
-        if objects.is_empty() {
-            self.buckets.remove(bucket);
+    pub(crate) fn remove(&mut self, bucket: &str, name: &str) {
+        if let Some(objects) = self.buckets.get_mut(bucket) {
+            objects.remove(name);
+            if objects.is_empty() {
+                self.buckets.remove(bucket);
+            }
         }
-        removed
     }
 
     /// Generations look like microseconds since 1970, and never repeat.

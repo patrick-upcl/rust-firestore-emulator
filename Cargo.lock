@@ -515,6 +515,7 @@ version = "1.2.0"
 dependencies = [
  "axum",
  "base64 0.23.1",
+ "emulator-rules",
  "getrandom",
  "googletest",
  "md5",
@@ -607,6 +608,7 @@ dependencies = [
  "emulator-database",
  "emulator-grpc",
  "emulator-http",
+ "emulator-rules",
  "emulator-storage",
  "emulator-tracing",
  "futures-util",
@@ -618,6 +620,7 @@ dependencies = [
  "hyper-util",
  "serde_json",
  "tikv-jemallocator",
+ "time",
  "tokio",
  "tonic",
  "tower",

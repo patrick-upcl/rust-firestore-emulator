@@ -19,8 +19,11 @@ use tokio::{
 use tower::{ServiceBuilder, ServiceExt};
 use tracing::{Level, debug, enabled, error, info};
 
+use crate::storage_firestore::ProjectDocuments;
+
 mod grpc_metrics;
 mod multiplex;
+mod storage_firestore;
 
 pub type Result<T, E = Box<dyn std::error::Error + Send + Sync>> = std::result::Result<T, E>;
 
@@ -85,11 +88,13 @@ pub async fn run_with_shutdown_grace(
 }
 
 /// Runs the Cloud Storage for Firebase emulator on its own `listener` until `shutdown` resolves.
+/// Its rules can read the documents of `project`.
 pub async fn run_storage(
+    project: &'static FirestoreProject,
     listener: TcpListener,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<()> {
-    let service = TowerToHyperService::new(emulator_storage::router());
+    let service = TowerToHyperService::new(emulator_storage::router(ProjectDocuments(project)));
     serve(
         "Storage",
         service,
