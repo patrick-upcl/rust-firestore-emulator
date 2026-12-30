@@ -112,6 +112,13 @@ fn count_target_changes(msgs: &[ResponseType], kind: TargetChangeType) -> usize 
         .count()
 }
 
+fn document_target(doc_ref: &DocumentRef) -> ListenerTarget {
+    ListenerTarget::DocumentTarget(DocumentTarget {
+        name: doc_ref.clone(),
+        last_read_time: Default::default(),
+    })
+}
+
 async fn drain_until_no_change(
     stream: &mut (impl tokio_stream::Stream<Item = Result<ListenResponse>> + Unpin),
 ) -> Vec<ResponseType> {
@@ -208,7 +215,7 @@ async fn query_and_document_target_watermarks_and_reset_consistency() {
         name: doc_ref.clone(),
         last_read_time: Default::default(),
     };
-    let (doc_reset_time, doc_msgs) = doc_target.reset(&db).await.unwrap();
+    let (doc_reset_time, doc_msgs) = doc_target.reset(1, &db, Timestamp::now()).await.unwrap();
     assert_eq!(doc_target.last_read_time, doc_reset_time);
     assert_eq!(doc_msgs.len(), 2);
     assert!(matches!(
@@ -219,12 +226,7 @@ async fn query_and_document_target_watermarks_and_reset_consistency() {
     assert!(matches!(&doc_msgs[1], ResponseType::DocumentChange(_)));
 
     let stale_doc_event = stored_doc_event(&db, doc_ref, doc_reset_time, Default::default());
-    assert!(
-        doc_target
-            .process_event(&stale_doc_event)
-            .unwrap()
-            .is_empty()
-    );
+    assert!(doc_target.process_event(1, &stale_doc_event).is_empty());
 
     // 2. QueryTarget::reset pins `last_reset_time` and ignores events at or before it.
     let mut target = QueryTarget::new(
@@ -233,13 +235,16 @@ async fn query_and_document_target_watermarks_and_reset_consistency() {
             .unwrap()
             .into(),
     );
-    let (reset_time, init_msgs) = target.reset(&db).await.unwrap();
+    let (reset_time, init_msgs) = target.reset(1, &db, Timestamp::now()).await.unwrap();
     assert_eq!(init_msgs.len(), 2); // Reset + DocumentChange(doc1)
 
     // An event at `reset_time` (or earlier) must be ignored completely even for an unseen doc.
     let stale_doc_ref: DocumentRef = format!("{root}/col/transient").parse().unwrap();
     let stale_event = stored_doc_event(&db, stale_doc_ref, reset_time, Default::default());
-    let (_, skipped) = target.process_event(&db, &stale_event).await.unwrap();
+    let (_, skipped) = target
+        .process_event(1, &db, &stale_event, Timestamp::now())
+        .await
+        .unwrap();
     assert!(skipped.is_empty());
 }
 
@@ -277,7 +282,7 @@ async fn document_listener_rejects_invalid_resume_read_time() {
         .expect("REMOVE frame must include RPC status cause");
     assert_eq!(cause.code, tonic::Code::InvalidArgument as i32);
 
-    // Stream must stay open with `self.target == None`, accepting a subsequent AddTarget.
+    // Stream must stay open without targets, accepting a subsequent AddTarget.
     req_tx
         .send(add_document_target_request(
             &root,
@@ -316,16 +321,8 @@ async fn buffered_pre_clear_events_are_ignored_on_compatible_listeners() {
 
     // 1. Direct Listener::process_event ignores events whose database handle is cleared.
     let (sender, mut rx) = mpsc::channel(16);
-    let mut listener = Listener {
-        id: 999,
-        project,
-        database_events: Default::default(),
-        sender,
-        target: Some(ListenerTarget::DocumentTarget(DocumentTarget {
-            name: doc_ref.clone(),
-            last_read_time: Default::default(),
-        })),
-    };
+    let mut listener = Listener::new(999, project, sender);
+    listener.targets.insert(1, document_target(&doc_ref));
 
     let ts_event = Timestamp::now();
     let buffered_event = stored_doc_event(
@@ -335,7 +332,12 @@ async fn buffered_pre_clear_events_are_ignored_on_compatible_listeners() {
         FieldMap::from([("v".to_string(), Value::integer(1))]),
     );
     project.clear_database(&root).await;
-    assert!(listener.process_event(&buffered_event).await.is_ok());
+    assert!(
+        listener
+            .process_event(&buffered_event, Timestamp::now())
+            .await
+            .is_ok()
+    );
     assert!(
         rx.try_recv().is_err(),
         "cleared database event must emit no frames"
@@ -489,13 +491,13 @@ async fn lagged_resubscribes_before_reset_and_converges_in_single_reset() {
 }
 
 #[tokio::test]
-async fn toctou_clear_retries_during_set_document_set_query_and_reset() {
+async fn toctou_clear_retries_during_add_target_and_reset() {
     let project = Box::leak(Box::new(FirestoreProject::new(FirestoreConfig::default())));
     let root: RootRef = "projects/p/databases/(default)".parse().unwrap();
     let col: CollectionRef = format!("{root}/col").parse().unwrap();
     let doc_ref: DocumentRef = format!("{root}/col/doc1").parse().unwrap();
 
-    // 1. set_document retries onto replacement database without sending duplicate Add.
+    // 1. add_target retries onto replacement database without sending duplicate Add.
     let db1 = project.database(&root).await;
     project.clear_database(&root).await;
     let db2 = project.database(&root).await;
@@ -510,15 +512,9 @@ async fn toctou_clear_retries_during_set_document_set_query_and_reset() {
 
     let (sender, rx) = mpsc::channel(16);
     let mut resp_stream = ReceiverStream::new(rx);
-    let mut listener = Listener {
-        id: 1001,
-        project,
-        database_events: Default::default(),
-        sender,
-        target: None,
-    };
+    let mut listener = Listener::new(1001, project, sender);
     listener
-        .set_document(Arc::clone(&db1), doc_ref.clone(), None)
+        .add_target(Arc::clone(&db1), 1, document_target(&doc_ref), None)
         .await
         .unwrap();
     let set_doc_msgs = drain_until_no_change(&mut resp_stream).await;
@@ -562,7 +558,7 @@ async fn toctou_clear_retries_during_set_document_set_query_and_reset() {
         )
     }));
 
-    // 3. set_query and reset on QueryTarget retry onto replacement database.
+    // 3. add_target and reset on QueryTarget retry onto replacement database.
     let query = QueryBuilder::from_collection(col.clone())
         .build()
         .unwrap()
@@ -579,15 +575,14 @@ async fn toctou_clear_retries_during_set_document_set_query_and_reset() {
     .unwrap();
     let (q_sender, q_rx) = mpsc::channel(16);
     let mut q_stream = ReceiverStream::new(q_rx);
-    let mut q_listener = Listener {
-        id: 1002,
-        project,
-        database_events: Default::default(),
-        sender: q_sender,
-        target: None,
-    };
+    let mut q_listener = Listener::new(1002, project, q_sender);
     q_listener
-        .set_query(Arc::clone(&db3), query, None)
+        .add_target(
+            Arc::clone(&db3),
+            1,
+            ListenerTarget::QueryTarget(QueryTarget::new(query)),
+            None,
+        )
         .await
         .unwrap();
     let set_query_msgs = drain_until_no_change(&mut q_stream).await;
@@ -756,7 +751,7 @@ async fn query_listener_terminates_with_failed_precondition_on_edition_change() 
             .unwrap()
             .into(),
     );
-    let (reset_time, _) = ent_target.reset(&db2).await.unwrap();
+    let (reset_time, _) = ent_target.reset(1, &db2, Timestamp::now()).await.unwrap();
     db2.set_enterprise_edition(false);
     let stale_event = DatabaseEvent {
         database:    Arc::downgrade(&db2),
@@ -764,7 +759,7 @@ async fn query_listener_terminates_with_failed_precondition_on_edition_change() 
         updates:     Default::default(),
     };
     let err = ent_target
-        .process_event(&db2, &stale_event)
+        .process_event(1, &db2, &stale_event, Timestamp::now())
         .await
         .unwrap_err();
     assert_eq!(
@@ -845,7 +840,7 @@ async fn clearing_edition_overridden_database_terminates_query_listener_without_
 }
 
 #[tokio::test]
-async fn set_query_with_resume_type_retries_cleared_db_with_reset_and_rejects_edition_mismatch() {
+async fn add_target_with_resume_type_retries_cleared_db_with_reset_and_rejects_edition_mismatch() {
     let project = Box::leak(Box::new(FirestoreProject::new(FirestoreConfig::default())));
     let root: RootRef = "projects/p/databases/(default)".parse().unwrap();
     let col: CollectionRef = format!("{root}/col").parse().unwrap();
@@ -861,7 +856,7 @@ async fn set_query_with_resume_type_retries_cleared_db_with_reset_and_rejects_ed
     .unwrap();
     let resume_ts = Timestamp::now();
 
-    // Clear `db1` and populate replacement `db2` before `set_query` resumes.
+    // Clear `db1` and populate replacement `db2` before `add_target` resumes.
     project.clear_database(&root).await;
     let db2 = project.database(&root).await;
     db2.create_doc(
@@ -875,21 +870,16 @@ async fn set_query_with_resume_type_retries_cleared_db_with_reset_and_rejects_ed
 
     let (sender, rx) = mpsc::channel(16);
     let mut resp_stream = ReceiverStream::new(rx);
-    let mut listener = Listener {
-        id: 1003,
-        project,
-        database_events: Default::default(),
-        sender,
-        target: None,
-    };
+    let mut listener = Listener::new(1003, project, sender);
     let query = QueryBuilder::from_collection(col.clone())
         .build()
         .unwrap()
         .into();
     listener
-        .set_query(
+        .add_target(
             Arc::clone(&db1),
-            query,
+            1,
+            ListenerTarget::QueryTarget(QueryTarget::new(query)),
             Some(target::ResumeType::ReadTime(resume_ts)),
         )
         .await
@@ -911,7 +901,7 @@ async fn set_query_with_resume_type_retries_cleared_db_with_reset_and_rejects_ed
     let mut std_target =
         QueryTarget::new(QueryBuilder::from_collection(col).build().unwrap().into());
     db2.set_enterprise_edition(true);
-    let err = std_target.resume(&db2, resume_ts).await.unwrap_err();
+    let err = std_target.resume(1, &db2, resume_ts).await.unwrap_err();
     assert!(matches!(err, GenericDatabaseError::FailedPrecondition(_)));
 }
 
@@ -1057,7 +1047,7 @@ async fn query_target_resume_tracks_suppressed_docs_and_avoids_reset() {
             .unwrap()
             .into(),
     );
-    let (resume_read_time, msgs) = target.resume(&db, prev_time).await.unwrap();
+    let (resume_read_time, msgs) = target.resume(1, &db, prev_time).await.unwrap();
 
     // No TargetChange::Reset; only doc2 DocumentChange + ExistenceFilter(count: 2).
     assert_eq!(msgs.len(), 2);
@@ -1092,7 +1082,10 @@ async fn query_target_resume_tracks_suppressed_docs_and_avoids_reset() {
         resume_read_time,
         FieldMap::from([("v".to_string(), Value::integer(99))]),
     );
-    let (_, skipped) = target.process_event(&db, &stale_event).await.unwrap();
+    let (_, skipped) = target
+        .process_event(1, &db, &stale_event, Timestamp::now())
+        .await
+        .unwrap();
     assert!(skipped.is_empty());
 
     // Subsequent event on previously suppressed `doc1` streams in-place WITHOUT Reset.
@@ -1103,7 +1096,10 @@ async fn query_target_resume_tracks_suppressed_docs_and_avoids_reset() {
         live_time,
         FieldMap::from([("v".to_string(), Value::integer(10))]),
     );
-    let (event_time, live_msgs) = target.process_event(&db, &live_event).await.unwrap();
+    let (event_time, live_msgs) = target
+        .process_event(1, &db, &live_event, Timestamp::now())
+        .await
+        .unwrap();
     assert_eq!(event_time, live_time);
     assert_eq!(live_msgs.len(), 1);
     assert!(matches!(
@@ -1169,7 +1165,7 @@ async fn query_target_resume_falls_back_to_reset_on_historical_error_and_stays_a
             .into(),
     );
 
-    let (reset_read_time, msgs) = target.resume(&db, prev_time).await.unwrap();
+    let (reset_read_time, msgs) = target.resume(1, &db, prev_time).await.unwrap();
     assert_eq!(msgs.len(), 2);
     assert!(matches!(
         &msgs[0],
@@ -1193,7 +1189,7 @@ async fn query_target_resume_falls_back_to_reset_on_historical_error_and_stays_a
     // Clearing the database causes `resume` to return Err(Aborted) without mutating
     // `last_reset_time` or `doctargets_by_name`.
     project.clear_database(&root).await;
-    let err = target.resume(&db, prev_time).await.unwrap_err();
+    let err = target.resume(1, &db, prev_time).await.unwrap_err();
     assert!(matches!(err, GenericDatabaseError::Aborted(_)));
     assert_eq!(target.last_reset_time, reset_read_time);
     assert_eq!(target.doctargets_by_name.len(), 1);
@@ -1205,6 +1201,7 @@ async fn query_target_resume_falls_back_to_reset_on_historical_error_and_stays_a
     };
     let direct_abort = target
         .handle_historical_resume_error(
+            1,
             later_time,
             &[],
             crate::error::AbortReason::DatabaseCleared.into(),

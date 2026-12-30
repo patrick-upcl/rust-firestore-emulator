@@ -144,32 +144,6 @@ async fn listen_query_target_handles_membership_resets_in_place_updates_and_32_r
 }
 
 #[rstest]
-#[case::remove_target(
-    ListenRequest {
-        database: DATABASE_ROOT.to_string(),
-        labels: HashMap::new(),
-        target_change: Some(listen_request::TargetChange::RemoveTarget(1)),
-        request_options: None,
-    },
-    Code::Unimplemented
-)]
-#[case::wrong_target_id(
-    ListenRequest {
-        database: DATABASE_ROOT.to_string(),
-        labels: HashMap::new(),
-        target_change: Some(listen_request::TargetChange::AddTarget(Target {
-            target_id: 2,
-            once: false,
-            expected_count: None,
-            target_type: Some(target::TargetType::Documents(DocumentsTarget {
-                documents: vec![doc_path("watch/d1")],
-            })),
-            resume_type: None,
-        })),
-        request_options: None,
-    },
-    Code::Unimplemented
-)]
 #[case::multi_doc_target(
     ListenRequest {
         database: DATABASE_ROOT.to_string(),
@@ -226,31 +200,6 @@ async fn listen_rejects_invalid_or_unimplemented_requests(
         .await
         .expect("listener emits error frame before closing");
     assert_status_code(first, expected_code);
-}
-
-#[gtest]
-#[tokio::test]
-async fn listen_rejects_second_target_on_same_stream_with_unimplemented() {
-    let mut db = TestEnv::new().build_db();
-    let (mut handle, _init) = db.listen_doc("watch/d1", None).await.unwrap();
-    handle
-        .send(ListenRequest {
-            database: DATABASE_ROOT.to_string(),
-            labels: HashMap::new(),
-            target_change: Some(listen_request::TargetChange::AddTarget(Target {
-                target_id: 1,
-                once: false,
-                expected_count: None,
-                target_type: Some(target::TargetType::Documents(DocumentsTarget {
-                    documents: vec![doc_path("watch/d2")],
-                })),
-                resume_type: None,
-            })),
-            request_options: None,
-        })
-        .await;
-    let err_frame = handle.next_raw().await.expect("error frame");
-    assert_status_code(err_frame, Code::Unimplemented);
 }
 
 #[gtest]
