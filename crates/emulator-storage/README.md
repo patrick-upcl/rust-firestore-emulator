@@ -1,7 +1,7 @@
 # emulator-storage
 
 ## Overview
-In-memory emulator for Cloud Storage for Firebase. It serves the `/v0` REST API that the `firebase/storage` web client uses, and what server SDKs such as the Firebase Admin SDK need of the Cloud Storage JSON API, on its own port (`--storage-host-port` / `FIREBASE_STORAGE_EMULATOR_HOST`). It depends on no other workspace crate.
+In-memory emulator for Cloud Storage for Firebase. It serves the `/v0` REST API that the `firebase/storage` web client uses, and what server SDKs such as the Firebase Admin SDK need of the Cloud Storage JSON API, on its own port (`--storage-host-port` / `FIREBASE_STORAGE_EMULATOR_HOST`). It depends on no other workspace crate. Design: [docs/designs/security-rules-web-sdk-and-storage.md](../../docs/designs/security-rules-web-sdk-and-storage.md).
 
 Every caller has full access; credentials are not read.
 
