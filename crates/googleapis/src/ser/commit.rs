@@ -29,7 +29,7 @@ use crate::{
 };
 
 /// Returns the only one of `options` that is set.
-fn at_most_one<T, E: de::Error>(
+pub(super) fn at_most_one<T, E: de::Error>(
     message: &str,
     options: impl IntoIterator<Item = Option<T>>,
 ) -> Result<Option<T>, E> {

@@ -42,6 +42,7 @@ use crate::{
 };
 
 mod commit;
+mod stream;
 
 pub(crate) fn deserialize_null_default<'de, D, T>(d: D) -> Result<T, D::Error>
 where
