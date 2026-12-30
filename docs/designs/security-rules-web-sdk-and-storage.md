@@ -187,23 +187,24 @@ Sizes are lines including tests: S < 400, M < 1,000, L < 2,500, XL more.
 
 ## Verification Plan
 
-*   **Engine:** unit tests per feature quoting the documentation page for the expected value; property tests that parsing and evaluation never panic; hostile inputs in a thread with a small stack.
+*   **Engine:** unit tests per feature quoting the documentation page for the expected value; property tests that parsing and evaluation never panic; hostile inputs in a thread with a 1.5 MiB stack.
 *   **Protocols:** black-box tests in [`emulator-tests`](../../crates/emulator-tests) replaying the exchanges described above.
 *   **End to end:** a client suite in [`test-suite/`](../../test-suite) using `firebase` and `rules-unit-testing`, run by `just sdk-test`. PRs 3 to 6 without rules can also run against Cloud Firestore. Running rules against the cloud needs deploying a ruleset to the test project; that is a maintainer decision.
 
 ## Open Questions
 
-Only production can settle these. The choice made now is the stricter or the documented one.
+Only production can settle these. The engine now takes the stricter or the documented answer.
 
 1.  Call depth: the language page says 20, the conditions page says 10. *Now 20.*
-2.  How the limit of 1,000 expressions is counted, and whether it is per write or per batch. *Now every evaluated operation except literals, per write.*
-3.  Storage overwrite: `create` or `update`? *Now both must allow.*
+2.  How is the limit of 1,000 expressions counted, and is it per write or per batch? *Now every evaluated operation except literals, per write.*
+3.  Storage overwrite: `create` or `update`? *Now both must allow (PR 10).*
 4.  Storage `list`: is the rule matched against the prefix itself? *Now yes.*
-5.  Queries: does a `!=` or `not-in` filter prove anything to a rule? Is the type of a numeric equality known (`where('n','==',1)` also matches `1.0`)? What is `request.path`? *Now no, no, and undetermined.*
+5.  Queries: does a `!=` or `not-in` filter prove anything to a rule? Is the type of a numeric equality known (`where('n','==',1)` also matches `1.0`)? Can a `<` filter return `NaN`? What is `request.path`? *Now no, no, no, and undetermined.*
 6.  The language page says overlapping `read` and `get` in one block "would fail", but also that rules combine by OR. *Now OR.*
-7.  `replace()`: is `\1` or `$1` in the substitution special? *Now literal.* `split()`: are trailing empty strings kept? *Now kept.* `size()`: code points or UTF-16 units? *Now code points.*
+7.  `replace()`: is `\1` or `$1` in the substitution special? *Now literal.* `split()`: are trailing empty strings kept? *Now kept.* `size()`: code points or UTF-16 units? *Now code points.* `math.round(-2.5)`: `-3` or `-2`? *Now `-3`.*
 8.  Does an unused `let` or argument whose expression fails also fail the function? *Now yes.*
-9.  `request.resource` on `delete`: `null` or absent? *Now `null`.*
+9.  `request.resource` on `delete`: `null` or absent? *Now `null`; absent on reads, where the reference says it is not present.*
+10. Are functions before the `service` block allowed? *Now yes.* Is a duplicate key in a map literal an error? *Now yes.*
 
 ## Alternatives Considered
 
