@@ -6,16 +6,23 @@ import {
     QuerySnapshot,
     collection,
     collectionGroup,
+    deleteDoc,
     doc,
     getCountFromServer,
     getDoc,
     getDocs,
+    increment,
     limit,
     onSnapshot,
     or,
     query,
+    runTransaction,
+    serverTimestamp,
+    setDoc,
     setLogLevel,
+    updateDoc,
     where,
+    writeBatch,
 } from 'firebase/firestore';
 import * as lite from 'firebase/firestore/lite';
 import { connection } from './utils';
@@ -32,6 +39,17 @@ import { connection } from './utils';
             }
             match /notes/{note} {
               allow read: if resource.data.owner == request.auth.uid;
+              allow create: if request.resource.data.owner == request.auth.uid
+                && request.resource.data.createdAt == request.time;
+              allow update: if resource.data.owner == request.auth.uid
+                && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['n']);
+            }
+            match /orders/{order} {
+              allow create: if getAfter(/databases/$(database)/documents/stock/$(request.resource.data.item)).data.left
+                == get(/databases/$(database)/documents/stock/$(request.resource.data.item)).data.left - 1;
+            }
+            match /stock/{item} {
+              allow get, update: if request.auth != null;
             }
             match /shared/{note} {
               allow get: if request.auth.uid in team(resource.data.team).members;
@@ -68,6 +86,7 @@ import { connection } from './utils';
             .set(server.doc('pages/p'), { n: 1 })
             .set(server.doc('posts/p/comments/c'), { public: true })
             .set(server.doc('admin/settings'), { n: 1 })
+            .set(server.doc('stock/pen'), { left: 5 })
             .commit();
     });
     afterAll(async () => {
@@ -151,6 +170,76 @@ import { connection } from './utils';
         expect(seen.some(snapshot => snapshot.get('secret') === true)).toBe(false);
     });
 
+    test('create, update and delete', async () => {
+        const mine = doc(alice(), 'notes/new');
+        await assertSucceeds(setDoc(mine, { owner: 'alice', n: 1, createdAt: serverTimestamp() }));
+        await assertFails(setDoc(doc(alice(), 'notes/other'), { owner: 'alice', n: 1, createdAt: new Date(0) }));
+        await assertFails(setDoc(doc(alice(), 'notes/other'), { owner: 'bob', createdAt: serverTimestamp() }));
+        await assertSucceeds(updateDoc(mine, { n: increment(1) }));
+        await assertFails(updateDoc(mine, { owner: 'bob' }));
+        await assertFails(updateDoc(doc(alice(), 'notes/b'), { n: 2 }));
+        await assertFails(deleteDoc(mine));
+        expect((await server.doc('notes/new').get()).get('n')).toBe(2);
+        expect((await server.doc('notes/other').get()).exists).toBe(false);
+    });
+
+    test('a batch with getAfter()', async () => {
+        const db = alice();
+        const order = doc(db, 'orders/o');
+        await assertFails(setDoc(order, { item: 'pen' }));
+        const batch = writeBatch(db);
+        batch.set(order, { item: 'pen' });
+        batch.update(doc(db, 'stock/pen'), { left: increment(-1) });
+        await assertSucceeds(batch.commit());
+        expect((await server.doc('stock/pen').get()).get('left')).toBe(4);
+
+        const denied = writeBatch(db);
+        denied.update(doc(db, 'stock/pen'), { left: 100 });
+        denied.set(doc(db, 'nowhere/x'), {});
+        await assertFails(denied.commit());
+        expect((await server.doc('stock/pen').get()).get('left')).toBe(4);
+    });
+
+    test('transactions', async () => {
+        const db = alice();
+        const pen = doc(db, 'stock/pen');
+        // The note is only read, so the SDK confirms it with a `verify` write.
+        const left = await assertSucceeds(
+            runTransaction(db, async transaction => {
+                await transaction.get(doc(db, 'notes/a'));
+                const { left } = (await transaction.get(pen)).data() as { left: number };
+                transaction.update(pen, { left: left - 1 });
+                transaction.set(doc(db, 'orders/t'), { item: 'pen' });
+                return left;
+            }),
+        );
+        expect(left).toBe(5);
+        await assertFails(runTransaction(db, transaction => transaction.get(doc(db, 'notes/b'))));
+
+        // The SDK runs a transaction again when another client was faster.
+        const buy = () =>
+            runTransaction(db, async transaction => {
+                const { left } = (await transaction.get(pen)).data() as { left: number };
+                transaction.update(pen, { left: left - 1 });
+            });
+        await Promise.all([buy(), buy(), buy()]);
+        expect((await server.doc('stock/pen').get()).get('left')).toBe(1);
+    });
+
+    test('a refused write is undone in the local view', async () => {
+        const seen: unknown[] = [];
+        const note = doc(alice(), 'notes/a');
+        const unsubscribe = onSnapshot(note, snapshot => seen.push(snapshot.get('owner')));
+        try {
+            await waitFor(() => seen.length > 0);
+            await assertFails(updateDoc(note, { owner: 'bob' }));
+            await waitFor(() => seen.length === 3);
+            expect(seen).toEqual(['alice', 'bob', 'alice']);
+        } finally {
+            unsubscribe();
+        }
+    });
+
     test('the REST API', async () => {
         const app = initializeApp({ projectId, apiKey: 'fake' }, 'security-rules');
         const db = lite.getFirestore(app);
@@ -161,6 +250,8 @@ import { connection } from './utils';
         await assertFails(lite.getDoc(lite.doc(notes, 'b')));
         await assertSucceeds(lite.getDocs(lite.query(notes, lite.where('owner', '==', 'alice'))));
         await assertFails(lite.getDocs(notes));
+        await assertSucceeds(lite.updateDoc(lite.doc(notes, 'a'), { n: 2 }));
+        await assertFails(lite.updateDoc(lite.doc(notes, 'b'), { n: 2 }));
         await deleteApp(app);
     });
 
