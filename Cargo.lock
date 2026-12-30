@@ -502,6 +502,8 @@ dependencies = [
  "googletest",
  "regex",
  "rstest",
+ "thiserror",
+ "time",
 ]
 
 [[package]]
