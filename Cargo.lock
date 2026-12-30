@@ -499,11 +499,14 @@ dependencies = [
 name = "emulator-rules"
 version = "1.2.0"
 dependencies = [
+ "base64 0.23.1",
  "googletest",
+ "proptest",
  "regex",
  "rstest",
  "thiserror",
  "time",
+ "tracing",
 ]
 
 [[package]]

@@ -1,8 +1,16 @@
 use googletest::prelude::*;
 use rstest::rstest;
 
-use super::load_error;
-use crate::{LoadError, Ruleset, Service};
+use super::{allows, decide, firestore, load_error, path, request};
+use crate::{LoadError, Method, RequestPath, Ruleset, Service, Value};
+
+const METHODS: [Method; 5] = [
+    Method::Get,
+    Method::List,
+    Method::Create,
+    Method::Update,
+    Method::Delete,
+];
 
 /// Puts `body` on line 2.
 fn wrap(version: u8, body: &str) -> String {
@@ -10,6 +18,178 @@ fn wrap(version: u8, body: &str) -> String {
         "rules_version = '{version}'; service cloud.firestore {{ match \
          /databases/{{db}}/documents {{\n{body}\n}} }}"
     )
+}
+
+// https://firebase.google.com/docs/firestore/security/rules-structure#granular_operations
+#[googletest::gtest]
+#[rstest]
+#[case("read", [true, true, false, false, false])]
+#[case("write", [false, false, true, true, true])]
+#[case("get", [true, false, false, false, false])]
+#[case("list", [false, true, false, false, false])]
+#[case("create", [false, false, true, false, false])]
+#[case("update", [false, false, false, true, false])]
+#[case("delete", [false, false, false, false, true])]
+#[case("get, delete", [true, false, false, false, true])]
+fn methods(#[case] allowed: &str, #[case] expected: [bool; 5]) {
+    let rules = firestore(&format!("match /a/{{b}} {{ allow {allowed}; }}"));
+    expect_that!(METHODS.map(|m| allows(&rules, m, "a/b")), eq(expected));
+}
+
+#[test]
+fn denies_without_a_matching_statement() {
+    let rules = firestore("match /a/{b} { allow read; }");
+    let decision = decide(&rules, &request(Method::Get, "x/y"));
+    assert!(!decision.allowed);
+    assert_eq!(decision.reason, "no matching allow statement for 'get'");
+}
+
+#[test]
+fn reasons_name_statement_and_failing_expression() {
+    let rules = firestore(
+        "match /a/{b} {\n  allow get: if false;\n  allow get: if 1 == 1 && request.auth.uid == \
+         b;\n}",
+    );
+    assert_eq!(
+        decide(&rules, &request(Method::Get, "a/b")).reason,
+        "false for 'get' @ L4:3, error for 'get' @ L5:3: L5:39 A null has no property 'uid'."
+    );
+}
+
+// https://firebase.google.com/docs/firestore/security/rules-structure#overlapping_match_statements
+#[test]
+fn any_matching_statement_can_allow() {
+    let rules = firestore(
+        "match /cities/{city} { allow read, write: if false; }
+         match /cities/{document=**} { allow read, write: if true; }",
+    );
+    assert!(allows(&rules, Method::Get, "cities/SF"));
+}
+
+// https://firebase.google.com/docs/firestore/security/rules-structure#hierarchical_data
+#[googletest::gtest]
+fn rules_do_not_cascade() {
+    let rules = firestore(
+        "match /cities/{city} { allow read; match /landmarks/{landmark} { allow write; } }",
+    );
+    expect_true!(allows(&rules, Method::Get, "cities/SF"));
+    expect_false!(allows(&rules, Method::Get, "cities/SF/landmarks/tower"));
+    expect_true!(allows(&rules, Method::Create, "cities/SF/landmarks/tower"));
+    expect_false!(allows(&rules, Method::Get, "cities"));
+}
+
+// https://firebase.google.com/docs/firestore/security/rules-structure#recursive_wildcards
+#[googletest::gtest]
+#[rstest]
+#[case::v1_below(1, "/cities/{document=**}", "cities/SF", true)]
+#[case::v1_deep(1, "/cities/{document=**}", "cities/SF/landmarks/tower", true)]
+#[case::v1_not_empty(1, "/cities/{city}/{document=**}", "cities/SF", false)]
+#[case::v1_subcollection(1, "/cities/{city}/{document=**}", "cities/SF/landmarks/tower", true)]
+#[case::v2_empty(2, "/cities/{city}/{document=**}", "cities/SF", true)]
+#[case::v2_group_root(2, "/{path=**}/songs/{song}", "songs/a", true)]
+#[case::v2_group_nested(2, "/{path=**}/songs/{song}", "artists/x/songs/a", true)]
+#[case::v2_group_deeper(2, "/{path=**}/songs/{song}", "songs/a/lines/b", false)]
+#[case::v2_group_twice(2, "/{path=**}/songs/{song}", "songs/a/songs/b", true)]
+fn recursive_wildcards(
+    #[case] version: u8,
+    #[case] pattern: &str,
+    #[case] document: &str,
+    #[case] expected: bool,
+) {
+    let source = wrap(version, &format!("match {pattern} {{ allow read; }}"));
+    let rules = Ruleset::parse(Service::Firestore, &source).unwrap();
+    expect_that!(allows(&rules, Method::Get, document), eq(expected));
+}
+
+#[googletest::gtest]
+fn wildcard_values() {
+    let rules = firestore(
+        "match /cities/{city}/{rest=**} {
+           allow get: if city == 'SF' && rest == /landmarks/tower && rest[1] == 'tower';
+           allow update: if rest == path('a/b');
+         }",
+    );
+    expect_true!(allows(&rules, Method::Get, "cities/SF/landmarks/tower"));
+    expect_false!(allows(&rules, Method::Get, "cities/LA/landmarks/tower"));
+    expect_false!(allows(&rules, Method::Update, "cities/SF"));
+}
+
+#[googletest::gtest]
+fn functions_see_the_scope_they_are_defined_in() {
+    let rules = firestore(
+        "function later() { return isX(database); }
+         function isX(v) { return v == 'x'; }
+         match /a/{id} {
+           function idIs(id2) { let same = id == id2; return same && isDefault(); }
+           function isDefault() { return database == '(default)'; }
+           allow get: if idIs('b');
+           allow create: if later();
+           match /c/{id} { allow get: if id == 'd' && idIs('b'); }
+         }",
+    );
+    expect_true!(allows(&rules, Method::Get, "a/b"));
+    expect_false!(allows(&rules, Method::Get, "a/c"));
+    expect_false!(allows(&rules, Method::Create, "a/b"));
+    expect_true!(allows(&rules, Method::Get, "a/b/c/d"));
+}
+
+/// The documentation places functions in the service; before the service is common in practice.
+#[test]
+fn functions_outside_match_statements() {
+    let source = "function outer() { return true; } service cloud.firestore {
+        function inner() { return outer(); } match /{a=**} { allow read: if inner(); } }";
+    let rules = Ruleset::parse(Service::Firestore, source).unwrap();
+    assert!(allows(&rules, Method::Get, "a/b"));
+}
+
+#[test]
+fn accepts_comments_missing_semicolons_and_version_1_by_default() {
+    let source = "// comment\nservice cloud.firestore { /* a\nb */ match /a/{b} {
+        function yes() { return true }
+        allow read: if yes() // no semicolon
+        allow write
+    } }";
+    Ruleset::parse(Service::Firestore, source).unwrap();
+}
+
+/// `request.resource` exists "on write requests only".
+/// <https://firebase.google.com/docs/reference/rules/rules.firestore.Request#resource>
+#[googletest::gtest]
+fn new_resource_is_only_there_for_writes() {
+    let rules = firestore("match /a/{b} { allow read, write: if request.resource == null; }");
+    expect_false!(allows(&rules, Method::Get, "a/b"));
+    expect_true!(allows(&rules, Method::Delete, "a/b"));
+}
+
+fn storage(version: u8, object: &str, method: Method, body: &str) -> bool {
+    let source = format!(
+        "rules_version = '{version}'; service firebase.storage {{ match /b/{{bucket}}/o {{ {body} \
+         }} }}"
+    );
+    let rules = Ruleset::parse(Service::Storage, &source).unwrap();
+    let mut request = request(method, "");
+    request.path = RequestPath::exact(&path(&format!("b/my-bucket/o/{object}")));
+    request.new_resource = Value::map([("size", 5.into()), ("contentType", "image/png".into())]);
+    request.query = Value::map([("userId", "me".into())]);
+    decide(&rules, &request).allowed
+}
+
+// https://firebase.google.com/docs/storage/security/rules-conditions
+#[googletest::gtest]
+fn storage_rules() {
+    let body = "match /images/{image} {
+        allow write: if request.resource.size < 5 * 1024 * 1024
+            && request.resource.contentType.matches('image/.*')
+            && image.size() < 32 && bucket == 'my-bucket' && request.params.userId == 'me';
+        allow read;
+    }";
+    expect_true!(storage(2, "images/a.png", Method::Create, body));
+    expect_false!(storage(2, "other/a.png", Method::Create, body));
+    // "list Security Rules operations [...] are only available in [...] Version 2":
+    // https://firebase.google.com/docs/storage/security/core-syntax#granular_operations
+    expect_true!(storage(2, "images/a", Method::List, body));
+    expect_true!(storage(1, "images/a", Method::Get, body));
+    expect_false!(storage(1, "images/a", Method::List, body));
 }
 
 #[googletest::gtest]

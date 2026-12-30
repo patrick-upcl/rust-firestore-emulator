@@ -1,7 +1,7 @@
-//! Standalone engine for Firebase Security Rules.
-#![expect(dead_code, reason = "used by the evaluator")]
+#![doc = include_str!("../README.md")]
 
 mod compile;
+mod eval;
 mod parser;
 mod re2;
 mod request;
@@ -53,4 +53,31 @@ impl Ruleset {
         let program = compile::compile(parser::parse(source)?, service)?;
         Ok(Self { service, program })
     }
+
+    /// Decides one operation.
+    ///
+    /// Use one `budget` for all operations of a client request. After
+    /// [`Outcome::NeedsDocument`], load the document and call again with the same arguments;
+    /// a repeated lookup is not counted twice.
+    pub fn evaluate(
+        &self,
+        request: &Request,
+        documents: &dyn Documents,
+        budget: &mut LookupBudget,
+    ) -> Outcome {
+        eval::evaluate(self, request, documents, budget)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Decided(Decision),
+    NeedsDocument(Lookup),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Decision {
+    pub allowed: bool,
+    /// For people: which statements decided, with their position in the source.
+    pub reason:  String,
 }
