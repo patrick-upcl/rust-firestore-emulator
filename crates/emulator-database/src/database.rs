@@ -45,6 +45,7 @@ use crate::{
     config::{DatabaseConcurrencyMode, DatabaseEdition, DatabaseSettings},
     database::field_path::FieldReference,
     error::{AbortReason, Result},
+    rules::Guard,
     unimplemented_bool,
     utils::SyncWriteMap,
 };
@@ -127,6 +128,8 @@ pub struct FirestoreDatabase {
     pub(crate) locks: Arc<LockManager>,
     transactions: RunningTransactions,
     optimistic_commit_lock: Mutex<()>,
+    /// Lets only one commit at a time retry after its rules met a document that was being written.
+    rules_retry_lock: Mutex<()>,
     events: std::sync::Mutex<EventChannel>,
 }
 
@@ -174,6 +177,7 @@ impl FirestoreDatabase {
                 Arc::clone(project.telemetry_arc()),
             ),
             optimistic_commit_lock: Default::default(),
+            rules_retry_lock: Default::default(),
             events: std::sync::Mutex::new(EventChannel::Idle),
         });
         db.locks.set_reaper(Arc::downgrade(&db));
@@ -286,6 +290,23 @@ impl FirestoreDatabase {
         match col {
             Some(col) => Ok(col.peek_doc(name).await),
             None => Ok(None),
+        }
+    }
+
+    /// The state of a document at `time`, or `None` while something is writing it. Never waits, so
+    /// a commit can call it while it holds its documents.
+    pub(crate) fn try_read_doc_at(
+        &self,
+        name: &DocumentRef,
+        time: Timestamp,
+    ) -> Option<Option<Arc<StoredDocumentVersion>>> {
+        let collection_id = name.collection_ref.collection_id.as_str();
+        let Some(collection) = self.collections.try_get_cloned(collection_id)? else {
+            return Some(None);
+        };
+        match collection.try_peek_doc(name)? {
+            Some(meta) => meta.try_read_mvcc_at(time),
+            None => Some(None),
         }
     }
 
@@ -420,7 +441,7 @@ impl FirestoreDatabase {
     }
 
     pub async fn write(self: &Arc<Self>, write: Write) -> Result<WriteResult> {
-        let (result, _) = self.write_with_version(write).await?;
+        let (result, _) = self.write_with_version(write, None).await?;
         Ok(result)
     }
 
@@ -439,17 +460,19 @@ impl FirestoreDatabase {
             document_id,
             fields,
             mask,
+            None,
             reference::generate_auto_id,
         )
         .await
     }
 
-    async fn create_doc_with_id_gen(
+    pub(crate) async fn create_doc_with_id_gen(
         self: &Arc<Self>,
         parent: &CollectionRef,
         document_id: &str,
         fields: impl Into<FieldMap>,
         mask: Option<DocumentMask>,
+        guard: Option<&Guard>,
         mut gen_id: impl FnMut() -> String,
     ) -> Result<Document> {
         let fields = fields.into();
@@ -465,7 +488,7 @@ impl FirestoreDatabase {
 
         if !document_id.is_empty() {
             let doc_ref = DocumentRef::new(parent.clone(), document_id);
-            let stored = self.try_create_doc_once(&doc_ref, fields).await?;
+            let stored = self.try_create_doc_once(&doc_ref, fields, guard).await?;
             return Ok(projection.project(&stored));
         }
 
@@ -473,7 +496,10 @@ impl FirestoreDatabase {
             let candidate_id = gen_id();
             reference::validate_document_id_segment(&candidate_id)?;
             let doc_ref = DocumentRef::new(parent.clone(), candidate_id);
-            match self.try_create_doc_once(&doc_ref, fields.clone()).await {
+            match self
+                .try_create_doc_once(&doc_ref, fields.clone(), guard)
+                .await
+            {
                 Ok(stored) => return Ok(projection.project(&stored)),
                 Err(GenericDatabaseError::AlreadyExists(_)) => continue,
                 Err(err) => return Err(err),
@@ -490,21 +516,25 @@ impl FirestoreDatabase {
         self: &Arc<Self>,
         doc_ref: &DocumentRef,
         fields: FieldMap,
+        guard: Option<&Guard>,
     ) -> Result<Arc<StoredDocumentVersion>> {
         let (_, stored) = self
-            .write_with_version(Write {
-                update_mask: None,
-                update_transforms: vec![],
-                current_document: Some(Precondition {
-                    condition_type: Some(precondition::ConditionType::Exists(false)),
-                }),
-                operation: Some(write::Operation::Update(Document {
-                    name: doc_ref.to_string(),
-                    fields,
-                    create_time: None,
-                    update_time: None,
-                })),
-            })
+            .write_with_version(
+                Write {
+                    update_mask: None,
+                    update_transforms: vec![],
+                    current_document: Some(Precondition {
+                        condition_type: Some(precondition::ConditionType::Exists(false)),
+                    }),
+                    operation: Some(write::Operation::Update(Document {
+                        name: doc_ref.to_string(),
+                        fields,
+                        create_time: None,
+                        update_time: None,
+                    })),
+                },
+                guard,
+            )
             .await?;
         stored.ok_or_else(|| {
             GenericDatabaseError::internal(format!(
@@ -522,19 +552,42 @@ impl FirestoreDatabase {
         current_document: Option<Precondition>,
         mask: Option<DocumentMask>,
     ) -> Result<Document> {
+        self.update_doc_as(
+            doc_ref,
+            fields.into(),
+            update_mask,
+            current_document,
+            mask,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn update_doc_as(
+        self: &Arc<Self>,
+        doc_ref: &DocumentRef,
+        fields: FieldMap,
+        update_mask: Option<DocumentMask>,
+        current_document: Option<Precondition>,
+        mask: Option<DocumentMask>,
+        guard: Option<&Guard>,
+    ) -> Result<Document> {
         let projection = mask.map(Projection::try_from).transpose()?;
         let (_, stored) = self
-            .write_with_version(Write {
-                update_mask,
-                update_transforms: vec![],
-                current_document,
-                operation: Some(write::Operation::Update(Document {
-                    name: doc_ref.to_string(),
-                    fields: fields.into(),
-                    create_time: None,
-                    update_time: None,
-                })),
-            })
+            .write_with_version(
+                Write {
+                    update_mask,
+                    update_transforms: vec![],
+                    current_document,
+                    operation: Some(write::Operation::Update(Document {
+                        name: doc_ref.to_string(),
+                        fields,
+                        create_time: None,
+                        update_time: None,
+                    })),
+                },
+                guard,
+            )
             .await?;
         Ok(match stored {
             Some(stored) => projection.project(&stored),
@@ -1385,6 +1438,7 @@ mod tests {
                 "",
                 FieldMap::from([("keep".to_string(), Value::integer(30))]),
                 None,
+                None,
                 || candidates.next().expect("unused candidate").to_string(),
             )
             .await
@@ -1406,7 +1460,7 @@ mod tests {
         // 3. Explicit non-empty document_id NEVER retries on AlreadyExists.
         let mut explicit_gen_calls = 0usize;
         let explicit_err = db
-            .create_doc_with_id_gen(&col, "collide1", FieldMap::new(), None, || {
+            .create_doc_with_id_gen(&col, "collide1", FieldMap::new(), None, None, || {
                 explicit_gen_calls += 1;
                 "should_not_be_called".to_string()
             })
@@ -1421,7 +1475,7 @@ mod tests {
             .unwrap();
         let mut gen_calls = 0usize;
         let foreign_err = db
-            .create_doc_with_id_gen(&foreign_col, "", FieldMap::new(), None, || {
+            .create_doc_with_id_gen(&foreign_col, "", FieldMap::new(), None, None, || {
                 gen_calls += 1;
                 "unused".to_string()
             })
@@ -1438,6 +1492,7 @@ mod tests {
                 Some(DocumentMask {
                     field_paths: vec!["".to_string()],
                 }),
+                None,
                 || {
                     gen_calls += 1;
                     "unused".to_string()
@@ -1454,6 +1509,7 @@ mod tests {
                 "",
                 FieldMap::from([("__reserved__".to_string(), Value::integer(1))]),
                 None,
+                None,
                 || {
                     gen_calls += 1;
                     "unused".to_string()
@@ -1467,7 +1523,7 @@ mod tests {
         // 5. Bounded retry exhaustion: never loops forever when every generated ID collides.
         let mut exhausted_calls = 0usize;
         let exhausted_err = db
-            .create_doc_with_id_gen(&col, "", FieldMap::new(), None, || {
+            .create_doc_with_id_gen(&col, "", FieldMap::new(), None, None, || {
                 exhausted_calls += 1;
                 "collide1".to_string()
             })

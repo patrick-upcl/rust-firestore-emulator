@@ -10,6 +10,7 @@ mod coverage;
 mod loading;
 mod reads;
 mod webchannel;
+mod writes;
 
 const DENY_ALL: &str = "match /{doc=**} { allow read, write: if false; }";
 

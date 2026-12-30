@@ -1029,8 +1029,8 @@ mod tests {
             .seal_for_commit(BTreeMap::from([(doc_ref.clone(), lease)]))
             .unwrap();
         DocumentMeta::apply_sealed_commit(
-            seal,
-            BTreeMap::from([(doc_ref.clone(), Some(meta))]),
+            &seal,
+            &BTreeMap::from([(doc_ref.clone(), Some(meta))]),
             |commit_ts, map| {
                 let contents = map.get_mut(doc_ref).unwrap().as_deref_mut().unwrap();
                 let create_time = contents
@@ -1048,6 +1048,7 @@ mod tests {
             },
         )
         .unwrap();
+        drop(seal);
     }
 
     fn assert_adjacent_invariants(
@@ -1201,8 +1202,8 @@ mod tests {
             .seal_for_commit(BTreeMap::from([(doc_ref.clone(), lease)]))
             .unwrap();
         DocumentMeta::apply_sealed_commit(
-            seal,
-            BTreeMap::from([(doc_ref.clone(), Some(live_meta))]),
+            &seal,
+            &BTreeMap::from([(doc_ref.clone(), Some(live_meta))]),
             |_, map| {
                 let contents = map.get_mut(&doc_ref).unwrap().as_deref_mut().unwrap();
                 contents.maybe_add_version(&ver)?;
@@ -1210,6 +1211,7 @@ mod tests {
             },
         )
         .unwrap();
+        drop(seal);
 
         let summary = project.usage_summary(None).await.unwrap();
         assert_eq!(summary.live_databases.len(), 1);
@@ -1960,8 +1962,8 @@ mod tests {
             .seal_for_commit(BTreeMap::from([(doc_v.clone(), lease)]))
             .unwrap();
         DocumentMeta::apply_sealed_commit(
-            seal,
-            BTreeMap::from([(doc_v.clone(), Some(meta_v))]),
+            &seal,
+            &BTreeMap::from([(doc_v.clone(), Some(meta_v))]),
             |base_ts, map| {
                 let contents = map.get_mut(&doc_v).unwrap().as_deref_mut().unwrap();
                 for idx in 0..300i64 {
@@ -1981,6 +1983,7 @@ mod tests {
             },
         )
         .unwrap();
+        drop(seal);
 
         // Direct blocking-worker check verifying the 256-version checkpoint returns Cancelled.
         let direct_cancel = Arc::new(AtomicBool::new(false));

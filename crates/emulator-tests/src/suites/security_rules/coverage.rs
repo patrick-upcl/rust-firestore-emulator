@@ -49,21 +49,21 @@ use Decision::{Owner, Refused, Rules};
 const RPCS: &[(&str, Decision)] = &[
     ("GetDocument", Rules),
     ("ListDocuments", Rules),
-    ("UpdateDocument", Refused),
-    ("DeleteDocument", Refused),
+    ("UpdateDocument", Rules),
+    ("DeleteDocument", Rules),
     ("BatchGetDocuments", Rules),
     ("BeginTransaction", Owner),
-    ("Commit", Refused),
+    ("Commit", Rules),
     ("Rollback", Owner),
     ("RunQuery", Rules),
     ("ExecutePipeline", Owner),
     ("RunAggregationQuery", Rules),
     ("PartitionQuery", Refused),
-    ("Write", Refused),
+    ("Write", Rules),
     ("Listen", Rules),
     ("ListCollectionIds", Owner),
-    ("BatchWrite", Refused),
-    ("CreateDocument", Refused),
+    ("BatchWrite", Rules),
+    ("CreateDocument", Rules),
 ];
 
 /// Sends a request that is fine for the owner.
@@ -247,7 +247,7 @@ const API: &[(&str, &str, &str, Decision)] = &[
         "POST",
         "{}:commit",
         r#"{"writes":[{"delete":"NAME"}]}"#,
-        Refused,
+        Rules,
     ),
     ("POST", "{}:batchWrite", "{}", Refused),
     ("POST", "{}:beginTransaction", "{}", Refused),
@@ -256,10 +256,10 @@ const API: &[(&str, &str, &str, Decision)] = &[
     ("POST", "{}:partitionQuery", "{}", Refused),
     ("POST", "{}/c/a:partitionQuery", "{}", Refused),
     ("GET", "{}/c", "", Rules),
-    ("POST", "{}/c", "{}", Refused),
+    ("POST", "{}/c", "{}", Rules),
     ("GET", "{}/c/a", "", Rules),
-    ("PATCH", "{}/c/a", "{}", Refused),
-    ("DELETE", "{}/c/a", "", Refused),
+    ("PATCH", "{}/c/a", "{}", Rules),
+    ("DELETE", "{}/c/a", "", Rules),
 ];
 const QUERY: &str = r#"{"structuredQuery":{"from":[{"collectionId":"c"}]}}"#;
 const COUNT: &str = r#"{"structuredAggregationQuery":{"structuredQuery":{"from":

@@ -23,14 +23,14 @@ use super::{
 };
 use crate::{GenericDatabaseError, error::Result, unimplemented_collection, unimplemented_option};
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct ValidatedWrite {
     pub(crate) doc_ref:      DocumentRef,
     pub(crate) precondition: Option<DocumentPrecondition>,
     pub(crate) operation:    ValidatedWriteOperation,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum ValidatedWriteOperation {
     Update {
         fields: FieldMap,
@@ -42,13 +42,13 @@ pub(crate) enum ValidatedWriteOperation {
     Verify,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct ValidatedFieldTransform {
     pub(crate) field_path: FieldPath,
     pub(crate) op: ValidatedTransformOp,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum ValidatedTransformOp {
     SetToRequestTime,
     Increment(Value),

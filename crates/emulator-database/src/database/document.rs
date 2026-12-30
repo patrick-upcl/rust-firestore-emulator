@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeMap,
     fmt::{self, Debug},
-    sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard},
+    sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError},
 };
 
 use googleapis::{
@@ -131,9 +131,24 @@ impl DocumentMeta {
         f(&self.contents.read())
     }
 
+    /// The state at `read_time`, or `None` while a commit is writing the document. Never waits.
+    pub(crate) fn try_read_mvcc_at(
+        &self,
+        read_time: Timestamp,
+    ) -> Option<Option<Arc<StoredDocumentVersion>>> {
+        let contents = match self.contents.0.try_read() {
+            Ok(contents) => contents,
+            Err(TryLockError::Poisoned(err)) => err.into_inner(),
+            Err(TryLockError::WouldBlock) => return None,
+        };
+        Some(contents.version_at_time(read_time).cloned())
+    }
+
+    /// Runs `apply` while no one else can read or write `docs`. The caller keeps `seal`, and must
+    /// drop it when the commit is done.
     pub(crate) fn apply_sealed_commit<R>(
-        seal: CommitSeal,
-        docs: BTreeMap<DocumentRef, Option<Arc<DocumentMeta>>>,
+        seal: &CommitSeal,
+        docs: &BTreeMap<DocumentRef, Option<Arc<DocumentMeta>>>,
         apply: impl FnOnce(
             Timestamp,
             &mut BTreeMap<DocumentRef, Option<&mut DocumentContents>>,
@@ -141,22 +156,18 @@ impl DocumentMeta {
     ) -> std::result::Result<R, CommitError> {
         seal.check_committing_active()?;
         if seal.len() != docs.len() {
-            drop(seal);
             return Err(CommitError::Other(GenericDatabaseError::internal(
                 "commit seal document count mismatch",
             )));
         }
 
-        let metas: Vec<(DocumentRef, Option<Arc<DocumentMeta>>)> = docs.into_iter().collect();
         let mut guards: Vec<(&DocumentRef, Option<RwLockWriteGuard<'_, DocumentContents>>)> =
-            Vec::with_capacity(metas.len());
-        for (doc_ref, meta) in &metas {
+            Vec::with_capacity(docs.len());
+        for (doc_ref, meta) in docs {
             let guard = match meta {
                 Some(meta) => {
                     if &meta.name != doc_ref {
                         let actual = &meta.name;
-                        drop(guards);
-                        drop(seal);
                         return Err(CommitError::Other(GenericDatabaseError::internal(format!(
                             "document meta name {actual} does not match key {doc_ref}",
                         ))));
@@ -172,32 +183,22 @@ impl DocumentMeta {
         for &(doc_ref, _) in &guards {
             let Some(lease) = seal.get(doc_ref) else {
                 let missing = doc_ref.clone();
-                drop(guards);
-                drop(seal);
                 return Err(CommitError::Other(GenericDatabaseError::internal(format!(
                     "missing write lease in CommitSeal for {missing}"
                 ))));
             };
             if commit_time < lease.acquire_time() {
-                drop(guards);
-                drop(seal);
                 return Err(CommitError::Other(GenericDatabaseError::internal(
                     "lock should always be acquired before claiming write/update time",
                 )));
             }
         }
 
-        let res = {
-            let mut contents_map: BTreeMap<DocumentRef, Option<&mut DocumentContents>> = guards
-                .iter_mut()
-                .map(|(doc_ref, guard)| ((*doc_ref).clone(), guard.as_deref_mut()))
-                .collect();
-            apply(commit_time, &mut contents_map)
-        };
-
-        drop(guards);
-        drop(seal);
-        res
+        let mut contents_map: BTreeMap<DocumentRef, Option<&mut DocumentContents>> = guards
+            .iter_mut()
+            .map(|(doc_ref, guard)| ((*doc_ref).clone(), guard.as_deref_mut()))
+            .collect();
+        apply(commit_time, &mut contents_map)
     }
 }
 
@@ -694,7 +695,7 @@ mod tests {
             .seal_for_commit(BTreeMap::from([(name.clone(), w)]))
             .unwrap();
         let docs = BTreeMap::from([(name.clone(), Some(Arc::clone(&meta)))]);
-        let commit_ts = DocumentMeta::apply_sealed_commit(seal, docs, |ts, map| {
+        let commit_ts = DocumentMeta::apply_sealed_commit(&seal, &docs, |ts, map| {
             let contents = map.get_mut(&name).unwrap().as_deref_mut().unwrap();
             contents.maybe_update(
                 &name,
@@ -704,6 +705,7 @@ mod tests {
             Ok(ts)
         })
         .unwrap();
+        drop(seal);
 
         let snap = meta.read_mvcc_at(commit_ts).unwrap();
         expect_eq!(snap.fields["v"].as_integer(), Some(7));
@@ -879,12 +881,13 @@ mod tests {
             (present_ref.clone(), Some(Arc::clone(&present_meta))),
             (absent_ref.clone(), None),
         ]);
-        let commit_ts = DocumentMeta::apply_sealed_commit(seal, docs, |ts, map| {
+        let commit_ts = DocumentMeta::apply_sealed_commit(&seal, &docs, |ts, map| {
             expect_that!(map.get(&present_ref), some(some(anything())));
             expect_that!(map.get(&absent_ref), some(none()));
             Ok(ts)
         })
         .unwrap();
+        drop(seal);
         expect_true!(commit_ts >= max_acquire);
 
         // Missing entry in `docs` still fails count check.
@@ -900,7 +903,8 @@ mod tests {
             .seal_for_commit(BTreeMap::from([(absent_ref.clone(), w2)]))
             .unwrap();
         let err =
-            DocumentMeta::apply_sealed_commit(seal2, BTreeMap::new(), |_, _| Ok(())).unwrap_err();
+            DocumentMeta::apply_sealed_commit(&seal2, &BTreeMap::new(), |_, _| Ok(())).unwrap_err();
+        drop(seal2);
         expect_true!(matches!(
             err,
             CommitError::Other(GenericDatabaseError::Internal(_))
@@ -919,8 +923,8 @@ mod tests {
             .seal_for_commit(BTreeMap::from([(absent_ref.clone(), w3)]))
             .unwrap();
         let err = DocumentMeta::apply_sealed_commit(
-            seal3,
-            BTreeMap::from([(unsealed_ref, None)]),
+            &seal3,
+            &BTreeMap::from([(unsealed_ref, None)]),
             |_, _| Ok(()),
         )
         .unwrap_err();

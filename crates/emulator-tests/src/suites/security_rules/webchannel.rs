@@ -4,7 +4,7 @@ use googleapis::fields;
 use http::StatusCode;
 use serde_json::{Value, json};
 
-use super::{load, token};
+use super::{load, owner, token};
 use crate::{
     harness::{
         builders::doc_path,
@@ -75,4 +75,28 @@ async fn a_session_keeps_the_identity_it_was_opened_with() {
 
     let seen = answers(&alice, 0).await;
     assert!(seen.contains("documentChange"), "{seen}");
+}
+
+#[tokio::test]
+async fn a_write_is_judged_by_the_token_of_its_client() {
+    let db = db().await;
+    let update = json!({ "streamToken": "AA==", "writes": [{ "update": {
+        "name": doc_path("notes/a"),
+        "fields": { "owner": { "stringValue": "alice" }, "n": { "integerValue": "1" } }
+    } }] });
+    for (authorization, expected) in [
+        (None, "PERMISSION_DENIED"),
+        (Some(token("bob")), "PERMISSION_DENIED"),
+        (Some(token("alice")), "commitTime"),
+    ] {
+        let open = json!({ "database": DATABASE_ROOT });
+        let channel = Channel::open_as(&db, authorization.as_deref(), "Write", open).await;
+        let mut back_channel = channel.connect(0, "&CI=0").await;
+        back_channel.messages().await;
+        channel.send(1, 1, update.clone()).await;
+        let answer = json!(back_channel.messages().await).to_string();
+        assert!(answer.contains(expected), "{answer}");
+    }
+    let fields = owner(&db).get("notes/a").await.unwrap().fields;
+    assert_eq!(fields, fields!({ "owner": "alice", "n": 1i64 }));
 }

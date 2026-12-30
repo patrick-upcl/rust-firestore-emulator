@@ -16,7 +16,7 @@ use googleapis::{
     google::{
         firestore::v1::{
             self, Document, DocumentMask, Precondition, StructuredQuery, Write, WriteResult,
-            structured_aggregation_query::Aggregation, value::ValueType,
+            structured_aggregation_query::Aggregation, value::ValueType, write,
         },
         protobuf::Timestamp,
         rpc,
@@ -31,7 +31,7 @@ use crate::{
     field_path::FieldReference,
     query::{CompositeOperator, FieldFilter, FieldOperator, Filter, Query, UnaryOperator},
     read_consistency::ReadConsistency,
-    reference::{CollectionRef, DocumentRef, Ref, RootRef},
+    reference::{CollectionRef, DocumentRef, Ref, RootRef, generate_auto_id},
     transaction::TransactionId,
 };
 
@@ -228,27 +228,30 @@ impl Access {
             .await
     }
 
-    /// Rules do not judge writes yet.
-    fn writer(&self) -> Result<&Arc<FirestoreDatabase>> {
-        if self.guard.is_some() {
-            crate::unimplemented!("a write that Security Rules have to decide");
-        }
-        Ok(&self.database)
-    }
-
     pub async fn commit(
         &self,
         writes: Vec<Write>,
         transaction: Option<TransactionId>,
     ) -> Result<(Timestamp, Vec<WriteResult>)> {
-        self.writer()?.commit(writes, transaction).await
+        let Some(guard) = &self.guard else {
+            return self.database.commit(writes, transaction).await;
+        };
+        if transaction.is_some() {
+            return Err(owner_only("a transaction id"));
+        }
+        self.database
+            .commit_non_transactional(writes, Some(guard))
+            .await
     }
 
+    /// Rules judge each write on its own.
     pub async fn batch_write(
         &self,
         writes: Vec<Write>,
     ) -> Result<(Vec<WriteResult>, Vec<rpc::Status>)> {
-        self.writer()?.batch_write(writes).await
+        self.database
+            .batch_write_as(writes, self.guard.as_ref())
+            .await
     }
 
     pub async fn create_doc(
@@ -258,9 +261,18 @@ impl Access {
         fields: FieldMap,
         mask: Option<DocumentMask>,
     ) -> Result<Document> {
-        self.writer()?
-            .create_doc(parent, document_id, fields, mask)
-            .await
+        let document = self
+            .database
+            .create_doc_with_id_gen(
+                parent,
+                document_id,
+                fields,
+                mask,
+                self.guard.as_ref(),
+                generate_auto_id,
+            )
+            .await?;
+        Ok(self.without_secrets(document).await)
     }
 
     pub async fn update_doc(
@@ -271,9 +283,39 @@ impl Access {
         current_document: Option<Precondition>,
         mask: Option<DocumentMask>,
     ) -> Result<Document> {
-        self.writer()?
-            .update_doc(name, fields, update_mask, current_document, mask)
-            .await
+        let document = self
+            .database
+            .update_doc_as(
+                name,
+                fields,
+                update_mask,
+                current_document,
+                mask,
+                self.guard.as_ref(),
+            )
+            .await?;
+        Ok(self.without_secrets(document).await)
+    }
+
+    /// Whoever may write a document may not always read it, so its fields are only returned to a
+    /// client that could `get` them.
+    async fn without_secrets(&self, mut document: Document) -> Document {
+        if self.guard.is_some() {
+            let written = document.update_time.unwrap_or_else(Timestamp::now);
+            let may_read = match document.name.parse() {
+                Ok(name) => {
+                    let mut budget = LookupBudget::single_document();
+                    self.get_doc(&name, ReadConsistency::ReadTime(written), &mut budget)
+                        .await
+                        .is_ok()
+                }
+                Err(_) => false,
+            };
+            if !may_read {
+                document.fields = FieldMap::default();
+            }
+        }
+        document
     }
 
     pub async fn delete_doc(
@@ -281,9 +323,32 @@ impl Access {
         name: &DocumentRef,
         current_document: Option<Precondition>,
     ) -> Result<()> {
-        self.writer()?.delete_doc(name, current_document).await
+        let write = Write {
+            operation: Some(write::Operation::Delete(name.to_string())),
+            current_document,
+            ..Default::default()
+        };
+        self.database
+            .write_with_version(write, self.guard.as_ref())
+            .await
+            .map(drop)
     }
 }
+
+/// What one write of a commit does.
+#[derive(Debug)]
+pub(crate) struct Change {
+    pub(crate) name:      DocumentRef,
+    /// The document as this write finds it, after the writes before it.
+    pub(crate) before:    Option<Arc<StoredDocumentVersion>>,
+    pub(crate) after:     Option<Arc<StoredDocumentVersion>>,
+    /// Only checks a precondition.
+    pub(crate) is_verify: bool,
+}
+
+/// Reads a document from before (`false`) or after (`true`) a commit. `None` when it cannot be
+/// read without waiting.
+type ReadNow<'a> = dyn Fn(&DocumentRef, bool) -> Option<Option<Arc<StoredDocumentVersion>>> + 'a;
 
 /// The rules that apply to a client.
 #[derive(Clone, Debug)]
@@ -318,6 +383,55 @@ impl Guard {
             query: Value::Null,
         };
         self.decide(database, &request, budget).await
+    }
+
+    /// Fails unless the rules allow every write of a commit. Returns `false` when `read` could not
+    /// answer, so that nothing is decided.
+    ///
+    /// A `verify` counts as `get`. Client SDKs send it in a transaction for documents that they
+    /// read but do not write, and its result tells whether the document changed.
+    pub(crate) fn check_writes(
+        &self,
+        root: &RootRef,
+        commit_time: Timestamp,
+        changes: &[Change],
+        read: &ReadNow<'_>,
+    ) -> Result<bool> {
+        let time = OffsetDateTime::try_from(commit_time)
+            .map_err(|err| GenericDatabaseError::internal(err.to_string()))?;
+        let mut budget = LookupBudget::multi_document();
+        let mut documents = Documents::default();
+        for change in changes {
+            let path = resource_path(&change.name.to_string());
+            let resource = |doc: &Option<Arc<StoredDocumentVersion>>| match doc {
+                Some(doc) => Ok(document(&path, fields(&doc.fields)?)),
+                None => Ok::<_, GenericDatabaseError>(Value::Null),
+            };
+            let (method, new_resource) = match (&change.before, &change.after) {
+                _ if change.is_verify => (Method::Get, Value::Null),
+                (_, None) => (Method::Delete, Value::Null),
+                (None, after) => (Method::Create, resource(after)?),
+                (Some(_), after) => (Method::Update, resource(after)?),
+            };
+            let request = Request {
+                method,
+                path: RequestPath::exact(&path),
+                auth: self.auth.clone(),
+                time,
+                resource: resource(&change.before)?,
+                new_resource,
+                query: Value::Null,
+            };
+            while let Some((lookup, name)) =
+                self.evaluate(root, &request, &documents, &mut budget)?
+            {
+                let Some(document) = read(&name, lookup.after) else {
+                    return Ok(false);
+                };
+                add_document(&mut documents, lookup, document.as_deref())?;
+            }
+        }
+        Ok(true)
     }
 
     /// Fails unless the rules allow every document that the query could return.
@@ -370,30 +484,54 @@ impl Guard {
         request: &Request,
         budget: &mut LookupBudget,
     ) -> Result<()> {
-        let mut documents = BTreeMap::<Lookup, LookupResult>::new();
-        loop {
-            let loaded = |lookup: &Lookup| {
-                let document = documents.get(lookup).cloned();
-                document.unwrap_or(LookupResult::Pending)
-            };
-            let outcome = self.ruleset.evaluate(request, &loaded, budget);
-            match outcome {
-                Outcome::Decided(decision) if decision.allowed => return Ok(()),
-                Outcome::Decided(decision) => return Err(denied(&decision.reason)),
-                Outcome::NeedsDocument(lookup) => {
-                    let name = lookup_name(&lookup, &database.name)?;
-                    // Reading at a time takes no locks.
-                    let now = ReadConsistency::ReadTime(Timestamp::now());
-                    let document = database.get_doc(&name, now).await?;
-                    let result = match document {
-                        Some(document) => LookupResult::Found(fields(&document.fields)?),
-                        None => LookupResult::Missing,
-                    };
-                    documents.insert(lookup, result);
-                }
+        let mut documents = Documents::default();
+        while let Some((lookup, name)) =
+            self.evaluate(&database.name, request, &documents, budget)?
+        {
+            // Reading at a time takes no locks.
+            let now = ReadConsistency::ReadTime(Timestamp::now());
+            let document = database.get_doc(&name, now).await?;
+            add_document(&mut documents, lookup, document.as_deref())?;
+        }
+        Ok(())
+    }
+
+    /// Fails unless the rules allow the request, or returns a document that they need first.
+    fn evaluate(
+        &self,
+        root: &RootRef,
+        request: &Request,
+        documents: &Documents,
+        budget: &mut LookupBudget,
+    ) -> Result<Option<(Lookup, DocumentRef)>> {
+        let loaded = |lookup: &Lookup| {
+            let document = documents.get(lookup).cloned();
+            document.unwrap_or(LookupResult::Pending)
+        };
+        match self.ruleset.evaluate(request, &loaded, budget) {
+            Outcome::Decided(decision) if decision.allowed => Ok(None),
+            Outcome::Decided(decision) => Err(denied(&decision.reason)),
+            Outcome::NeedsDocument(lookup) => {
+                let name = lookup_name(&lookup, root)?;
+                Ok(Some((lookup, name)))
             }
         }
     }
+}
+
+type Documents = BTreeMap<Lookup, LookupResult>;
+
+fn add_document(
+    documents: &mut Documents,
+    lookup: Lookup,
+    document: Option<&StoredDocumentVersion>,
+) -> Result<()> {
+    let result = match document {
+        Some(document) => LookupResult::Found(fields(&document.fields)?),
+        None => LookupResult::Missing,
+    };
+    documents.insert(lookup, result);
+    Ok(())
 }
 
 fn denied(reason: &str) -> GenericDatabaseError {

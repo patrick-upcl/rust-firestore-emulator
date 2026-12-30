@@ -12,7 +12,7 @@ use googleapis::{
         protobuf::Timestamp,
     },
 };
-use tokio::time::Instant;
+use tokio::time::{Instant, timeout_at};
 use tracing::{Level, Span, debug, field::display, instrument};
 
 use super::{
@@ -34,8 +34,16 @@ use super::{
 use crate::{
     GenericDatabaseError,
     error::{AbortReason, CommitError, Result},
+    rules::{Change, Guard},
     unimplemented,
 };
+
+/// The commit time, a result per write, and the stored document if the commit had only one.
+type AppliedCommit = (
+    Timestamp,
+    Vec<WriteResult>,
+    Option<Arc<StoredDocumentVersion>>,
+);
 
 struct ValidatedCommitWrites {
     target_docs: BTreeSet<DocumentRef>,
@@ -52,12 +60,20 @@ fn extract_write_doc_ref(write: &Write) -> Option<DocumentRef> {
 impl FirestoreDatabase {
     /// Executes a `BatchWrite` via a 4-pass pipeline (Passes 1–3 pre-validation/guards before
     /// Pass 4 concurrent execution via `join_all`), returning per-write results and statuses.
-    #[instrument(level = Level::DEBUG, skip_all, fields(
-        count = writes.len(),
-    ), err(level = Level::DEBUG))]
     pub async fn batch_write(
         self: &Arc<Self>,
         writes: Vec<Write>,
+    ) -> Result<(Vec<WriteResult>, Vec<googleapis::google::rpc::Status>)> {
+        self.batch_write_as(writes, None).await
+    }
+
+    #[instrument(level = Level::DEBUG, skip_all, fields(
+        count = writes.len(),
+    ), err(level = Level::DEBUG))]
+    pub(crate) async fn batch_write_as(
+        self: &Arc<Self>,
+        writes: Vec<Write>,
+        guard: Option<&Guard>,
     ) -> Result<(Vec<WriteResult>, Vec<googleapis::google::rpc::Status>)> {
         // Pass 1: reject duplicate target documents before structural validation so duplicate
         // writes win precedence even alongside malformed or cross-database writes.
@@ -99,7 +115,7 @@ impl FirestoreDatabase {
                 .map(async |validated| -> Result<_> {
                     let doc_ref = validated.doc_ref.clone();
                     match self
-                        .apply_single_non_transactional(doc_ref, vec![validated])
+                        .apply_single_non_transactional(doc_ref, vec![validated], guard)
                         .await
                     {
                         Ok((_, mut results, _)) => {
@@ -138,7 +154,7 @@ impl FirestoreDatabase {
         transaction: Option<TransactionId>,
     ) -> Result<(Timestamp, Vec<WriteResult>)> {
         let Some(transaction_id) = transaction else {
-            return self.commit_non_transactional(writes).await;
+            return self.commit_non_transactional(writes, None).await;
         };
 
         Span::current().record("txn_id", display(transaction_id));
@@ -174,9 +190,10 @@ impl FirestoreDatabase {
         }
     }
 
-    pub(super) async fn write_with_version(
+    pub(crate) async fn write_with_version(
         self: &Arc<Self>,
         write: Write,
+        guard: Option<&Guard>,
     ) -> Result<(WriteResult, Option<Arc<StoredDocumentVersion>>)> {
         let validated = ValidatedWrite::parse(write, &self.name)?;
         if self.is_cleared() {
@@ -185,7 +202,7 @@ impl FirestoreDatabase {
 
         let doc_ref = validated.doc_ref.clone();
         let (_, mut results, stored) = self
-            .apply_single_non_transactional(doc_ref, vec![validated])
+            .apply_single_non_transactional(doc_ref, vec![validated], guard)
             .await?;
         let result = results
             .pop()
@@ -211,6 +228,7 @@ impl FirestoreDatabase {
         self: &Arc<Self>,
         doc_ref: DocumentRef,
         writes: Vec<ValidatedWrite>,
+        guard: Option<&Guard>,
     ) -> Result<(
         Timestamp,
         Vec<WriteResult>,
@@ -229,14 +247,15 @@ impl FirestoreDatabase {
             return Err(AbortReason::DatabaseCleared.into());
         }
         let seal = session.seal_for_commit(BTreeMap::from([(doc_ref, lease)]))?;
-        self.apply_sealed_commit_writes(seal, writes)
+        self.apply_sealed_commit_writes(seal, writes, guard)
             .await
             .map_err(Into::into)
     }
 
-    async fn commit_non_transactional(
+    pub(crate) async fn commit_non_transactional(
         self: &Arc<Self>,
         writes: Vec<Write>,
+        guard: Option<&Guard>,
     ) -> Result<(Timestamp, Vec<WriteResult>)> {
         if self.is_cleared() {
             return Err(AbortReason::DatabaseCleared.into());
@@ -254,7 +273,7 @@ impl FirestoreDatabase {
                 .next()
                 .expect("single target doc");
             let (time, results, _) = self
-                .apply_single_non_transactional(doc_ref, validated.writes)
+                .apply_single_non_transactional(doc_ref, validated.writes, guard)
                 .await?;
             return Ok((time, results));
         }
@@ -284,7 +303,7 @@ impl FirestoreDatabase {
             match sealed {
                 Ok(seal) => {
                     let (time, results, _) = self
-                        .apply_sealed_commit_writes(seal, validated.writes)
+                        .apply_sealed_commit_writes(seal, validated.writes, guard)
                         .await?;
                     return Ok((time, results));
                 }
@@ -418,7 +437,7 @@ impl FirestoreDatabase {
         }
 
         let seal = Arc::clone(session).seal_for_commit(write_leases)?;
-        let (time, results, _) = self.apply_sealed_commit_writes(seal, writes).await?;
+        let (time, results, _) = self.apply_sealed_commit_writes(seal, writes, None).await?;
         drop(_optimistic_guard);
         Ok((time, results))
     }
@@ -427,14 +446,8 @@ impl FirestoreDatabase {
         self: &Arc<Self>,
         seal: CommitSeal,
         writes: Vec<ValidatedWrite>,
-    ) -> std::result::Result<
-        (
-            Timestamp,
-            Vec<WriteResult>,
-            Option<Arc<StoredDocumentVersion>>,
-        ),
-        CommitError,
-    > {
+        guard: Option<&Guard>,
+    ) -> std::result::Result<AppliedCommit, CommitError> {
         // Track whether each target document's final write in this batch can persist a document
         // version. When a document is absent from storage (`peek_doc_meta` is `None`) and its
         // final write is `Delete`, staging is guaranteed to cancel any in-batch pending state
@@ -468,6 +481,47 @@ impl FirestoreDatabase {
             docs.insert(doc_ref, meta);
         }
 
+        let Some(guard) = guard else {
+            let applied = self.try_apply_writes(&seal, &docs, writes, None)?;
+            return applied.ok_or_else(|| {
+                GenericDatabaseError::internal("a commit without rules cannot be busy").into()
+            });
+        };
+
+        // The rules read other documents without waiting, because two commits that hold their own
+        // documents and wait for each other's would never end. When one is being written, start
+        // over, one commit at a time so that they cannot keep disturbing each other. Waiting for
+        // that turn is safe: `seal` cannot be wounded, and who has the turn needs no more leases.
+        let deadline = Instant::now() + self.project.timeouts.write;
+        let mut turn = None;
+        loop {
+            if let Some(applied) =
+                self.try_apply_writes(&seal, &docs, writes.clone(), Some(guard))?
+            {
+                return Ok(applied);
+            }
+            if turn.is_none() {
+                turn = timeout_at(deadline, self.rules_retry_lock.lock())
+                    .await
+                    .ok();
+            } else {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            if Instant::now() >= deadline {
+                return Err(CommitError::Aborted(AbortReason::WriteTimeout));
+            }
+        }
+    }
+
+    /// Applies the writes of a commit, or returns `None` when `guard` has to read a document that
+    /// is being written at the moment.
+    fn try_apply_writes(
+        self: &Arc<Self>,
+        seal: &CommitSeal,
+        docs: &BTreeMap<DocumentRef, Option<Arc<DocumentMeta>>>,
+        writes: Vec<ValidatedWrite>,
+        guard: Option<&Guard>,
+    ) -> std::result::Result<Option<AppliedCommit>, CommitError> {
         DocumentMeta::apply_sealed_commit(seal, docs, |commit_time, contents_map| {
             if self.is_cleared() {
                 return Err(CommitError::Aborted(AbortReason::DatabaseCleared));
@@ -484,14 +538,51 @@ impl FirestoreDatabase {
                 .collect();
             let mut staged_results: Vec<(DocumentRef, Vec<Value>)> =
                 Vec::with_capacity(writes.len());
+            let mut changes = Vec::new();
+            let mut failed_precondition = None;
 
             for write in writes {
                 let doc_ref = write.doc_ref.clone();
                 let staged = staged_docs.get_mut(&doc_ref).ok_or_else(|| {
                     GenericDatabaseError::internal(format!("missing staged document for {doc_ref}"))
                 })?;
-                let transform_results = self.stage_write(write, staged, commit_time)?;
+                if let Some(condition) = write.precondition
+                    && let Err(err) = staged.check_precondition(condition)
+                {
+                    if guard.is_none() {
+                        return Err(err.into());
+                    }
+                    // Rules decide first, or the error would tell a client what it may not read.
+                    failed_precondition.get_or_insert(err);
+                }
+                let is_verify = matches!(write.operation, ValidatedWriteOperation::Verify);
+                let before = staged.current_version().cloned();
+                let transform_results = self.stage_write(write.operation, staged, commit_time)?;
+                if guard.is_some() {
+                    changes.push(Change {
+                        name: doc_ref.clone(),
+                        before,
+                        after: staged.current_version().cloned(),
+                        is_verify,
+                    });
+                }
                 staged_results.push((doc_ref, transform_results));
+            }
+
+            if let Some(guard) = guard {
+                let read = |name: &DocumentRef, after_commit| match staged_docs.get(name) {
+                    Some(staged) if after_commit => Some(staged.current_version().cloned()),
+                    Some(staged) => Some(staged.persisted_current_version().cloned()),
+                    // Whoever writes this document later gets a later commit time, and whoever
+                    // has an earlier one is still writing it or is done.
+                    None => self.try_read_doc_at(name, commit_time),
+                };
+                if !guard.check_writes(&self.name, commit_time, &changes, &read)? {
+                    return Ok(None);
+                }
+            }
+            if let Some(err) = failed_precondition {
+                return Err(err.into());
             }
 
             // Cloud Firestore populates every `WriteResult.update_time` in a commit from the
@@ -541,26 +632,17 @@ impl FirestoreDatabase {
                 });
             }
 
-            Ok((commit_time, write_results, single_stored))
+            Ok(Some((commit_time, write_results, single_stored)))
         })
     }
 
     #[instrument(level = Level::DEBUG, skip_all, err(level = Level::DEBUG))]
     fn stage_write(
         &self,
-        write: ValidatedWrite,
+        operation: ValidatedWriteOperation,
         document: &mut StagedDocument<'_>,
         commit_time: Timestamp,
     ) -> Result<Vec<Value>> {
-        let ValidatedWrite {
-            doc_ref: _,
-            precondition,
-            operation,
-        } = write;
-
-        if let Some(condition) = precondition {
-            document.check_precondition(condition)?;
-        }
         let mut transform_results = vec![];
 
         match operation {
@@ -755,6 +837,7 @@ mod tests {
         FirestoreConfig, FirestoreProject, GenericDatabaseError,
         database::read_consistency::ReadConsistency,
         reference::{DocumentRef, RootRef},
+        rules::Caller,
     };
 
     async fn test_db() -> (
@@ -2754,5 +2837,59 @@ mod tests {
                 "invalid commit_time must reject before detaching or mutating fields"
             );
         }
+    }
+
+    /// A rule reads `flags/open` while something else is writing to that collection.
+    #[tokio::test(start_paused = true)]
+    async fn rules_wait_for_documents_that_are_being_written_without_blocking() {
+        let (project, root, db) = test_db().await;
+        let flag: DocumentRef = format!("{root}/flags/open").parse().unwrap();
+        let target: DocumentRef = format!("{root}/c/a").parse().unwrap();
+        let set = |value| FieldMap::from([("v".to_string(), Value::boolean(value))]);
+        db.update_doc(&flag, set(false), None, None, None)
+            .await
+            .unwrap();
+        project
+            .load_rules(
+                "p",
+                "service cloud.firestore { match /databases/{d}/documents/c/{id} {
+                   allow write: if get(/databases/$(d)/documents/flags/open).data.v;
+                 } }",
+            )
+            .unwrap();
+        let caller = Caller::from_authorization(None);
+        let access = project.access(&caller, &root).await.unwrap();
+        let commit = || access.commit(vec![update_write(&target, set(true), None)], None);
+        let flags = db.get_collection(&flag.collection_ref).await;
+
+        // Two of them wait. Both see what was written in the meantime.
+        let guard = flags.documents_write().await;
+        let mut first = Box::pin(commit());
+        let mut second = Box::pin(access.commit(
+            vec![update_write(
+                &format!("{root}/c/b").parse().unwrap(),
+                set(true),
+                None,
+            )],
+            None,
+        ));
+        for _ in 0..20 {
+            assert!(futures_util::poll!(&mut first).is_pending());
+            assert!(futures_util::poll!(&mut second).is_pending());
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        drop(guard);
+        db.update_doc(&flag, set(true), None, None, None)
+            .await
+            .unwrap();
+        first.await.unwrap();
+        second.await.unwrap();
+
+        // It gives up in the end, and lets go of its document.
+        let guard = flags.documents_write().await;
+        let err = commit().await.unwrap_err();
+        assert_eq!(err.grpc_code(), tonic::Code::Aborted);
+        drop(guard);
+        commit().await.unwrap();
     }
 }

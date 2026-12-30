@@ -142,6 +142,16 @@ impl<K, V> SyncWriteMap<K, V> {
         self.inner.read().await.get(key).cloned()
     }
 
+    /// Like [`Self::get_cloned`], but `None` instead of waiting for a writer.
+    pub(crate) fn try_get_cloned<Q>(&self, key: &Q) -> Option<Option<V>>
+    where
+        K: Borrow<Q> + Eq + Hash,
+        Q: ?Sized + Eq + Hash,
+        V: Clone,
+    {
+        Some(self.inner.try_read().ok()?.get(key).cloned())
+    }
+
     /// Runs a synchronous closure against a shared read view of the underlying map under a single
     /// read lock, preventing callers from holding the read guard across `.await` points.
     pub(crate) async fn read_with<R>(&self, f: impl FnOnce(&HashMap<K, V>) -> R) -> R {

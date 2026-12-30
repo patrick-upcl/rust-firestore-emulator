@@ -57,6 +57,11 @@ impl Collection {
         self.documents.get_cloned(&name.document_id).await
     }
 
+    /// Like [`Self::peek_doc`], but `None` instead of waiting for a writer.
+    pub(crate) fn try_peek_doc(&self, name: &DocumentRef) -> Option<Option<Arc<DocumentMeta>>> {
+        self.documents.try_get_cloned(&name.document_id)
+    }
+
     /// Get all documents in an allocated Vec, not using Iterator to keep the lock time minimal.
     pub(crate) async fn docs(&self) -> Vec<Arc<DocumentMeta>> {
         self.documents.values_cloned().await

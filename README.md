@@ -131,6 +131,7 @@ They stay until they are replaced or the emulator stops, also when databases are
 | anything else | `UNAUTHENTICATED` |
 
 - Queries are judged by what their filters prove, not by the documents they find. `!=`, `not-in` and filters on the document id prove nothing.
+- A commit goes through completely or not at all. `get()` reads the state before it and `getAfter()` the state after it. Rules are checked before preconditions, and a `verify` write, which the client SDKs send in transactions, needs permission to `get` the document.
 - Clients cannot use pipelines, `ListCollectionIds`, transaction ids, or the settings of a database. The client SDKs do not need them for reads and writes; their transactions check preconditions.
 - `/emulator/v1` needs no credentials, because test tools send none.
 
