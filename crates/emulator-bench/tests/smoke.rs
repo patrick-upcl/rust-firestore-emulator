@@ -2305,8 +2305,8 @@ mod mutants_config_sync {
 
         let reordered_ok =
             "test_tool = \"nextest\" # trailing comment\r\ntest_package = [\r\n'googleapis', # \
-             inline comment\r\n\"emulator-tests\",\r\n\"emulator-tracing\", \
-             \"emulator-http\",\r\n\"emulator-grpc\", \
+             inline comment\r\n\"emulator-tests\",\r\n\"emulator-tracing\", \"emulator-http\", \
+             \"emulator-storage\",\r\n\"emulator-grpc\", \
              \"emulator-database\",\r\n\"firestore-emulator\", # trailing \
              comma\r\n]\r\nexclude_globs = [\"crates/emulator-bench/**\", \
              \"crates/emulator-tests/**\"]\r\nexclude_re = ['#\\[tracing::instrument']\r\n";
