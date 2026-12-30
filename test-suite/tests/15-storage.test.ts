@@ -1,3 +1,5 @@
+import { RulesTestEnvironment, assertFails, assertSucceeds, initializeTestEnvironment } from '@firebase/rules-unit-testing';
+import { Firestore } from '@google-cloud/firestore';
 import { Storage } from '@google-cloud/storage';
 import { FirebaseApp, deleteApp, initializeApp } from 'firebase/app';
 import {
@@ -170,5 +172,101 @@ const host = process.env['FIREBASE_STORAGE_EMULATOR_HOST'];
     test('what is missing says so', async () => {
         await bucket.file('a').save('a');
         await expect(bucket.file('a').copy('b')).rejects.toMatchObject({ code: 501 });
+    });
+});
+
+(host ? describe : describe.skip)('Cloud Storage security rules', () => {
+    const projectId = 'demo-storage-rules';
+    const rules = `
+        rules_version = '2';
+        service firebase.storage {
+          match /b/{bucket}/o {
+            match /users/{uid}/{file} {
+              allow read: if request.auth.uid == uid;
+              allow create: if request.auth.uid == uid && request.resource.size < 1000 * 1000;
+              allow update: if request.resource.metadata.color == 'red';
+            }
+            match /clubs/{club}/{file} {
+              allow get: if club in
+                firestore.get(/databases/(default)/documents/users/$(request.auth.uid)).data.clubs;
+            }
+            match /public/{file=**} {
+              allow read;
+            }
+          }
+        }`;
+    let testEnv: RulesTestEnvironment;
+
+    beforeAll(async () => {
+        testEnv = await initializeTestEnvironment({ projectId, storage: { rules } });
+    });
+    beforeEach(async () => {
+        await fetch(`http://${host}/internal/reset`, { method: 'POST' });
+        await testEnv.withSecurityRulesDisabled(async context => {
+            const names = ['users/alice/x', 'users/bob/x', 'clubs/chess/x', 'public/x'];
+            await Promise.all(names.map(name => uploadString(ref(context.storage(), name), 'data')));
+        });
+    });
+    afterAll(() => testEnv.cleanup());
+
+    const alice = () => testEnv.authenticatedContext('alice').storage();
+    const anyone = () => testEnv.unauthenticatedContext().storage();
+
+    test('read', async () => {
+        await assertSucceeds(getMetadata(ref(alice(), 'users/alice/x')));
+        await assertSucceeds(getBytes(ref(alice(), 'users/alice/x')));
+        await assertFails(getMetadata(ref(alice(), 'users/bob/x')));
+        await assertFails(getBytes(ref(anyone(), 'users/alice/x')));
+        await assertSucceeds(getBytes(ref(anyone(), 'public/x')));
+        await expect(getBytes(ref(anyone(), 'users/alice/x'))).rejects.toMatchObject({ code: 'storage/unauthorized' });
+    });
+
+    test('list', async () => {
+        await assertSucceeds(listAll(ref(anyone(), 'public')));
+        await assertFails(listAll(ref(anyone(), 'users/alice')));
+        await assertFails(listAll(ref(anyone())));
+    });
+
+    test('write', async () => {
+        await assertSucceeds(uploadString(ref(alice(), 'users/alice/new'), 'data'));
+        await assertFails(uploadString(ref(alice(), 'users/bob/new'), 'data'));
+        await assertFails(uploadString(ref(alice(), 'users/alice/x'), 'data'));
+        await assertSucceeds(updateMetadata(ref(alice(), 'users/alice/x'), { customMetadata: { color: 'red' } }));
+        await assertFails(updateMetadata(ref(alice(), 'users/alice/x'), { customMetadata: { color: 'blue' } }));
+        await assertFails(deleteObject(ref(alice(), 'users/alice/x')));
+    });
+
+    test('resumable upload', async () => {
+        const file = ref(alice(), 'users/alice/big');
+        await assertFails(uploadBytesResumable(file, new Uint8Array(1000 * 1000)).then());
+        await expect(getMetadata(file)).rejects.toMatchObject({ code: 'storage/object-not-found' });
+        await assertSucceeds(uploadBytesResumable(file, new Uint8Array(1000 * 1000 - 1)).then());
+    });
+
+    test('a download URL does not need permission', async () => {
+        const url = await getDownloadURL(ref(alice(), 'users/alice/x'));
+        expect((await fetch(url)).status).toBe(200);
+        expect((await fetch(url.replace(/token=.*/, 'token=wrong'))).status).toBe(403);
+    });
+
+    test('firestore.get()', async () => {
+        const firestore = new Firestore({ projectId });
+        const user = firestore.doc('users/alice');
+        try {
+            await user.set({ clubs: ['chess'] });
+            await assertSucceeds(getBytes(ref(alice(), 'clubs/chess/x')));
+            await user.set({ clubs: ['golf'] });
+            await assertFails(getBytes(ref(alice(), 'clubs/chess/x')));
+            await user.delete();
+            await assertFails(getBytes(ref(alice(), 'clubs/chess/x')));
+        } finally {
+            await firestore.terminate();
+        }
+    });
+
+    test('rules that do not compile', async () => {
+        const environment = initializeTestEnvironment({ projectId, storage: { rules: 'service firebase.storage {' } });
+        await expect(environment).rejects.toThrow(/Error compiling rules/);
+        await assertSucceeds(getBytes(ref(anyone(), 'public/x')));
     });
 });
