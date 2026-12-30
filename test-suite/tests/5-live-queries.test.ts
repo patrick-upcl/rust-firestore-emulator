@@ -886,6 +886,49 @@ describe.each(editions)('$description', fs => {
             );
     });
 
+    describe('raw listen with several targets', () => {
+        // Only checks Rust and Cloud: how the Java emulator frames this is not known.
+        notImplementedInJava ||
+            test.concurrent('targets are added, fail and are removed independently on one stream', async () => {
+                const coll = subCollection();
+                await coll.doc('d1').set(writeData({ v: 1 }));
+                const all = toRunQueryProto(coll);
+                const ones = toRunQueryProto(coll.where('v', '==', 1));
+                const database = all.parent.split('/documents')[0];
+
+                const stream = await RawQueryListenStream.open(fs.firestore, 'multi-target');
+                try {
+                    await stream.writeRequest({ database, addTarget: { targetId: 2, query: all } });
+                    const first = await stream.collectBatch({ targetId: 2 });
+                    expect(first.addedTargets).toEqual([2]);
+                    expect(first.docs.map(d => shortDocId(d.name ?? ''))).toEqual(['d1']);
+
+                    await stream.writeRequest({ database, addTarget: { targetId: 4, query: ones } });
+                    const second = await stream.collectBatch({ targetId: 4 });
+                    expect(second.addedTargets).toEqual([4]);
+                    expect(second.docs.map(d => shortDocId(d.name ?? ''))).toEqual(['d1']);
+
+                    // A target that is refused does not end the stream.
+                    await stream.writeRequest({ database, addTarget: { targetId: 6, query: all, resumeToken: Buffer.from('garbage') } });
+                    const refused = await stream.collectUntilRemove('refused');
+                    expect(refused.remove.targetIds).toEqual([6]);
+                    expect(refused.remove.cause?.code).toBe(3);
+
+                    await stream.writeRequest({ database, removeTarget: 4 });
+                    const removed = await stream.collectUntilRemove('removed');
+                    expect(removed.remove.targetIds).toEqual([4]);
+                    expect(removed.remove.cause ?? null).toBeNull();
+
+                    await coll.doc('d2').set(writeData({ v: 1 }));
+                    const live = await stream.collectBatch({ targetId: 2, requireChanges: true });
+                    expect(live.changedDocs.map(d => shortDocId(d.name ?? ''))).toContain('d2');
+                    expect(stream.ended).toBe(false);
+                } finally {
+                    await stream.close();
+                }
+            });
+    });
+
     function subCollection(coll = fs.collection) {
         return coll.doc().collection('collection');
     }
