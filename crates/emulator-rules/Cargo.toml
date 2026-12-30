@@ -1,0 +1,18 @@
+[package]
+name = "emulator-rules"
+version = { workspace = true }
+edition = "2024"
+rust-version = { workspace = true }
+license = { workspace = true }
+repository = { workspace = true }
+publish = { workspace = true }
+
+[dependencies]
+regex = { workspace = true }
+
+[dev-dependencies]
+googletest = { workspace = true }
+rstest = { workspace = true }
+
+[lints]
+workspace = true

@@ -496,6 +496,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "emulator-rules"
+version = "1.2.0"
+dependencies = [
+ "googletest",
+ "regex",
+ "rstest",
+]
+
+[[package]]
 name = "emulator-storage"
 version = "1.2.0"
 dependencies = [

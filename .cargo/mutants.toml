@@ -4,7 +4,7 @@ test_tool = "nextest"
 # and runs only `--package=<crate>`, so pairing `test_workspace = true` with
 # `additional_cargo_test_args = ["--exclude", "emulator-bench"]` failed the baseline
 # (`error: --exclude can only be used together with --workspace`).
-# Listing the 8 crates in `test_package` (without `test_workspace`) omits `emulator-bench`
+# Listing the 9 crates in `test_package` (without `test_workspace`) omits `emulator-bench`
 # from both compilation and test runs while keeping cross-crate `emulator-tests` active on
 # mutants. Pass `--test-package <crate>` on the CLI to override for crate-only checks
 # (`--test-workspace=false` does not override `test_package` in cargo-mutants 27.1.0).
@@ -13,6 +13,7 @@ test_package = [
     "emulator-database",
     "emulator-grpc",
     "emulator-http",
+    "emulator-rules",
     "emulator-storage",
     "emulator-tracing",
     "emulator-tests",
@@ -20,7 +21,7 @@ test_package = [
 ]
 # Floor above the default 20s: cargo-mutants times the full single-crate `cargo nextest run`
 # invocation (`~0.4s`-`0.7s` for `googleapis` / `emulator-database`), keeping
-# `timeout_multiplier * baseline` at `~2s`-`3.5s` (< 20s), while full 8-crate mutant runs
+# `timeout_multiplier * baseline` at `~2s`-`3.5s` (< 20s), while full 9-crate mutant runs
 # execute the entire suite (`~2.4s` solo and across 4 parallel runs), plus contention headroom.
 minimum_test_timeout = 45.0
 gitignore = true
