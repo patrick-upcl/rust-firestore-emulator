@@ -43,6 +43,36 @@ pub(crate) struct PreparedDatabase {
 }
 
 impl PreparedDatabase {
+    pub(crate) fn new(name: RootRef, settings: DatabaseSettings) -> Self {
+        Self {
+            name,
+            settings,
+            collections: HashMap::new(),
+            document_count: 0,
+        }
+    }
+
+    /// Adds a document after checking its fields.
+    pub(crate) fn insert(
+        &mut self,
+        doc_ref: DocumentRef,
+        fields: FieldMap,
+    ) -> Result<(), SnapshotError> {
+        validate_writable_fields(&fields)?;
+        let col_docs = self
+            .collections
+            .entry(doc_ref.collection_ref.collection_id.clone())
+            .or_default();
+        if col_docs.contains_key(&doc_ref.document_id) {
+            return Err(SnapshotError::InvalidFormat(format!(
+                "duplicate document in snapshot: {doc_ref}"
+            )));
+        }
+        col_docs.insert(doc_ref.document_id.clone(), (doc_ref, fields));
+        self.document_count += 1;
+        Ok(())
+    }
+
     pub(crate) fn name(&self) -> &RootRef {
         &self.name
     }
@@ -543,15 +573,11 @@ impl SnapshotDecoder {
                 }
                 let edition = wire::decode_database_edition(frame.database_edition)?;
                 let concurrency_mode = wire::decode_concurrency_mode(frame.concurrency_mode)?;
-                self.current_db = Some(PreparedDatabase {
-                    name: root,
-                    settings: DatabaseSettings {
-                        edition,
-                        concurrency_mode,
-                    },
-                    collections: HashMap::new(),
-                    document_count: 0,
-                });
+                let settings = DatabaseSettings {
+                    edition,
+                    concurrency_mode,
+                };
+                self.current_db = Some(PreparedDatabase::new(root, settings));
                 self.total_databases += 1;
                 Ok(false)
             }
@@ -575,19 +601,7 @@ impl SnapshotDecoder {
                 }
                 let full_path = format!("{}/{}", db.name, frame.document_path);
                 let doc_ref: DocumentRef = full_path.parse()?;
-                validate_writable_fields(&frame.fields)?;
-
-                let col_docs = db
-                    .collections
-                    .entry(doc_ref.collection_ref.collection_id.clone())
-                    .or_default();
-                if col_docs.contains_key(&doc_ref.document_id) {
-                    return Err(SnapshotError::InvalidFormat(format!(
-                        "duplicate document in snapshot: {doc_ref}"
-                    )));
-                }
-                col_docs.insert(doc_ref.document_id.clone(), (doc_ref, frame.fields));
-                db.document_count += 1;
+                db.insert(doc_ref, frame.fields)?;
                 self.total_documents += 1;
                 Ok(false)
             }

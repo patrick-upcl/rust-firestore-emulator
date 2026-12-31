@@ -1,6 +1,7 @@
 pub use config::*;
 pub use database::*;
 pub use error::GenericDatabaseError;
+pub use firestore_export::FirestoreExportError;
 pub use project::FirestoreProject;
 #[doc(hidden)]
 pub use project::UsageSummaryPermitGuard;
@@ -11,6 +12,7 @@ pub use usage_summary::DatabaseUsageSummary;
 pub mod config;
 mod database;
 mod error;
+mod firestore_export;
 mod listener;
 mod project;
 pub mod rules;

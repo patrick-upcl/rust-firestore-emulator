@@ -106,6 +106,7 @@ http = { workspace = true }
 http-body = { workspace = true }
 hyper = { workspace = true, features = ["http1", "http2", "server"] }
 hyper-util = { workspace = true, features = ["http1", "http2", "server-auto", "server-graceful", "service", "tokio"] }
+serde_json = { workspace = true }
 time = { workspace = true }
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tonic = { workspace = true, features = ["router"] }
@@ -115,7 +116,6 @@ tracing = { workspace = true }
 [dev-dependencies]
 http-body-util = { workspace = true }
 hyper = { workspace = true, features = ["client", "http1"] }
-serde_json = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 tikv-jemallocator = { workspace = true }

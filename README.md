@@ -73,6 +73,18 @@ FIRESTORE_EMULATOR_HOST=127.0.0.1:8080 cargo run -- --import checkpoint.fsemu
 FIRESTORE_EMULATOR_HOST=127.0.0.1:8080 FIRESTORE_EMULATOR_IMPORT=checkpoint.fsemu cargo run --release
 ```
 
+Start with the data of Google's emulator, from a folder written by `firebase emulators:export` or `--export-on-exit`:
+
+```shell
+FIRESTORE_EMULATOR_HOST=127.0.0.1:8080 cargo run -- --import ./export
+```
+
+- The path is the export folder, its `firestore_export` folder, or the `*.overall_export_metadata` file in there.
+- Documents keep the project of the export, so clients must use the same project ID. The log names it.
+- Data that cannot be read stops the start with an error that names the document or the file. Nothing is left out silently.
+- Not supported: Datastore namespaces and numeric Datastore IDs. Data of the other emulators, such as `auth_export`, is ignored.
+- The whole export is in memory: about 3 GB for an export of 1 GB with a million documents.
+
 Save and restore checkpoints in the emulator's native `.fsemu` binary snapshot format (not Firebase CLI or Cloud Firestore exports) over HTTP or via the **Export** / **Import** controls in the Web UI (`http://127.0.0.1:8080/`):
 
 - **Export (`GET /emulator/v1/export`)**: Captures all databases by default, or specific databases via repeatable `?database=projects/<project>/databases/<database>` parameters (trailing `/documents` is optional; unknown databases return `404`).
@@ -105,7 +117,7 @@ curl -fsSL "http://127.0.0.1:8080/emulator/v1/usage-summary?database=projects/de
 | `--storage-host-port <HOST:PORT>` | `FIREBASE_STORAGE_EMULATOR_HOST` | Optional `SocketAddr` for the [Cloud Storage for Firebase emulator](./crates/emulator-storage/README.md). Without it, no Storage port is opened. |
 | `--long-contention-timeout` | `FIRESTORE_EMULATOR_LONG_CONTENTION_TIMEOUT` | Use Cloud-like lock contention timeouts (`15s` write / `16s` read) instead of fast test defaults (`2s` write / `5s` read). |
 | `--default-enterprise` | `FIRESTORE_EMULATOR_DEFAULT_ENTERPRISE` | Default newly created databases (after startup) to Enterprise Edition (optimistic concurrency) instead of Standard Edition (pessimistic concurrency). |
-| `--import <PATH>` | `FIRESTORE_EMULATOR_IMPORT` | Preload a native `.fsemu` binary snapshot before binding the listening TCP socket (retaining each database's snapshot edition and concurrency settings; invalid files or directories fail fast with a non-zero exit). |
+| `--import <PATH>` | `FIRESTORE_EMULATOR_IMPORT` | Preload a native `.fsemu` binary snapshot, or the Firestore data of a `firebase emulators:export` folder, before binding the listening TCP socket (retaining each database's snapshot edition and concurrency settings; invalid files or directories fail fast with a non-zero exit). |
 | `--rules <PATH>` | `FIRESTORE_EMULATOR_RULES` | Firestore [Security Rules](#security-rules) for every project that has no rules of its own. A file that cannot be read or does not compile stops the start with a non-zero exit. |
 | `--transaction-idle-timeout-ms <MS>` | `FIRESTORE_EMULATOR_TRANSACTION_IDLE_TIMEOUT_MS` | Optional positive override (ms) for active transaction idle timeout (defaults to `60s` unused / `120s` used minimum). |
 | `--transaction-max-lifetime-ms <MS>` | `FIRESTORE_EMULATOR_TRANSACTION_MAX_LIFETIME_MS` | Optional positive override (ms) for active transaction maximum lifetime (defaults to `270s`). |

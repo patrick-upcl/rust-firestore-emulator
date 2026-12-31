@@ -1,5 +1,6 @@
 use std::{
     collections::{BTreeSet, HashMap},
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -23,12 +24,13 @@ use crate::{
     database::lock::ContentionBroadcaster,
     error::Result,
     event::ProjectEvent,
+    firestore_export::{self, FirestoreExportError},
     listener::Listener,
     reference::RootRef,
     rules::{Caller, LoadedRules},
     snapshot::{
         ExportSnapshotPlan, ExportTarget, ImportSummary, ImportedDatabase, SnapshotError,
-        codec::SnapshotDecoder,
+        codec::{PreparedDatabase, SnapshotDecoder},
     },
     telemetry::{ProjectConfigSnapshot, ProjectTelemetry, ProjectTelemetrySnapshot},
     timeouts::Timeouts,
@@ -407,12 +409,38 @@ impl FirestoreProject {
             let chunk = chunk_res?;
             decoder.feed(&chunk)?;
         }
-        let prepared = decoder.finish()?;
+        Ok(self.install(decoder.finish()?).await)
+    }
+
+    /// Loads a Firestore export as the Firebase CLI and Google's emulator write it, given its
+    /// `.overall_export_metadata` file. Databases get the default settings of this project. Changes
+    /// nothing when any part of the export cannot be read.
+    pub async fn import_firestore_export(
+        &'static self,
+        metadata_file: &Path,
+    ) -> std::result::Result<ImportSummary, FirestoreExportError> {
+        let _import_guard = self
+            .import_lock
+            .try_lock()
+            .map_err(|_| SnapshotError::ImportInProgress)?;
+        let settings = crate::DatabaseSettings::for_edition(DatabaseEdition::from_enterprise(
+            self.default_enterprise,
+        ));
+        let metadata_file = metadata_file.to_owned();
+        let prepared =
+            tokio::task::spawn_blocking(move || firestore_export::read(&metadata_file, settings))
+                .await
+                .expect("reading an export does not panic")?;
+        Ok(self.install(prepared).await)
+    }
+
+    /// Replaces or adds the given databases, while the caller holds the import lock.
+    async fn install(&'static self, prepared: Vec<PreparedDatabase>) -> ImportSummary {
         if prepared.is_empty() {
-            return Ok(ImportSummary {
+            return ImportSummary {
                 databases: Vec::new(),
                 import_id: None,
-            });
+            };
         }
 
         let import_id = self.next_import_id.fetch_add(1, Ordering::Relaxed);
@@ -463,12 +491,11 @@ impl FirestoreProject {
         }
 
         drop(replaced_dbs);
-        drop(_import_guard);
 
-        Ok(ImportSummary {
+        ImportSummary {
             databases: summary_dbs,
             import_id: Some(import_id),
-        })
+        }
     }
 }
 

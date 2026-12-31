@@ -699,12 +699,16 @@ async fn cli_import_fails_fast_before_binding_on_invalid_inputs() {
         stderr
     };
 
-    // 1. Directory path (e.g., Firebase Java emulator export folder).
+    // 1. Directory that is not a Firebase export.
     let subdir = dir.path().join("firebase-export-dir");
     fs::create_dir_all(&subdir).unwrap();
     let dir_stderr = run_failure(&subdir, false);
     assert!(dir_stderr.contains("directory"), "{dir_stderr}");
     assert!(dir_stderr.contains(".fsemu"), "{dir_stderr}");
+    assert!(
+        dir_stderr.contains("the directory has no firebase-export-metadata.json"),
+        "{dir_stderr}"
+    );
 
     // 2. Missing file (both `--import` and `FIRESTORE_EMULATOR_IMPORT`).
     let missing_path = dir.path().join("missing.fsemu");
@@ -792,4 +796,103 @@ async fn cli_import_fails_fast_before_binding_on_invalid_inputs() {
     }
 
     drop(occupied_listener);
+}
+
+/// Made by hand, in the format of `firebase emulators:export`.
+fn firebase_export() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/firebase-export")
+}
+
+#[tokio::test]
+async fn cli_import_loads_a_firebase_export() {
+    let export = firebase_export();
+    let firestore = export.join("firestore_export");
+    let metadata_file = firestore.join("firestore_export.overall_export_metadata");
+    for path in [&export, &firestore, &metadata_file] {
+        let mut cmd = base_command();
+        cmd.arg("--host-port").arg("127.0.0.1:0");
+        cmd.arg("--import").arg(path);
+        let emulator = spawn_and_wait_listening(
+            cmd,
+            &format!(
+                "Loaded Firestore export from {}: 1 database(s), 2 document(s)",
+                path.display()
+            ),
+        );
+
+        let documents = "/v1/projects/demo-import/databases/(default)/documents";
+        let (status, alice) =
+            http_get_json(emulator.addr, &format!("{documents}/users/alice")).await;
+        assert_eq!(status, StatusCode::OK, "{alice}");
+        assert_eq!(
+            alice["fields"],
+            serde_json::json!({
+                "name": {"stringValue": "Alice"},
+                "born": {"timestampValue": "1990-01-01T00:00:00Z"},
+                "tags": {"arrayValue": {"values": [{"stringValue": "a"}, {"stringValue": "b"}]}},
+                "address": {"mapValue": {"fields": {"city": {"stringValue": "Springfield"}}}},
+                "none": {"arrayValue": {"values": []}},
+            })
+        );
+        let order = format!("{documents}/users/alice/orders/first");
+        let (status, order) = http_get_json(emulator.addr, &order).await;
+        assert_eq!(status, StatusCode::OK, "{order}");
+        assert_eq!(order["fields"]["total"]["doubleValue"], 12.5);
+    }
+}
+
+#[test]
+fn cli_import_of_a_firebase_export_says_what_is_missing_or_damaged() {
+    let dir = TempDirGuard::new("firebase-export");
+    let metadata = dir.path().join("firebase-export-metadata.json");
+
+    // Other emulators load their part themselves.
+    fs::write(
+        &metadata,
+        r#"{"version": "0.0.0", "auth": {"path": "auth_export"}}"#,
+    )
+    .unwrap();
+    let mut cmd = base_command();
+    cmd.arg("--host-port").arg("127.0.0.1:0");
+    cmd.arg("--import").arg(dir.path());
+    let expected = format!("'{}' has no Firestore data", dir.path().display());
+    drop(spawn_and_wait_listening(cmd, &expected));
+
+    let failure = |content: &str| {
+        fs::write(&metadata, content).unwrap();
+        let mut cmd = base_command();
+        cmd.arg("--host-port").arg("127.0.0.1:0");
+        cmd.arg("--import").arg(dir.path());
+        let output = cmd.output().unwrap();
+        assert!(!output.status.success());
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+    let stderr = failure("{");
+    assert!(
+        stderr.contains("firebase-export-metadata.json: "),
+        "{stderr}"
+    );
+    let stderr = failure(r#"{"firestore": {}}"#);
+    assert!(
+        stderr.contains("'firestore' has no 'metadata_file'"),
+        "{stderr}"
+    );
+
+    let name = "test.overall_export_metadata";
+    let stderr = failure(&format!(
+        r#"{{"firestore": {{"metadata_file": "{name}"}}}}"#
+    ));
+    assert!(stderr.contains(name), "{stderr}");
+    let original =
+        firebase_export().join("firestore_export/firestore_export.overall_export_metadata");
+    let mut bytes = fs::read(original).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    fs::write(dir.path().join(name), bytes).unwrap();
+    let stderr = failure(&format!(
+        r#"{{"firestore": {{"metadata_file": "{name}"}}}}"#
+    ));
+    assert!(
+        stderr.contains("damaged at byte 8: a checksum does not match"),
+        "{stderr}"
+    );
 }

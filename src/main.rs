@@ -16,13 +16,17 @@ use std::{
 use bytes::Bytes;
 use clap::Parser;
 use emulator_database::{
-    FirestoreConfig, FirestoreProject,
-    snapshot::{EXPORT_CHUNK_BYTES, SnapshotError},
+    FirestoreConfig, FirestoreExportError, FirestoreProject,
+    snapshot::{EXPORT_CHUNK_BYTES, ImportSummary, SnapshotError},
 };
 use emulator_tracing::DefaultTracing;
 use firestore_emulator::{run, run_storage};
 use tokio::net::TcpListener;
 use tracing::{Level, enabled, info};
+
+use crate::firebase_export::FirebaseExport;
+
+mod firebase_export;
 
 #[cfg(target_os = "linux")]
 #[global_allocator]
@@ -99,12 +103,13 @@ struct Args {
     #[arg(long, env = "FIRESTORE_EMULATOR_TRANSACTION_MAX_LIFETIME_MS")]
     transaction_max_lifetime_ms: Option<NonZeroU64>,
 
-    /// Optional path to a .fsemu snapshot file to preload before listening.
+    /// Optional path to data to load before listening: a .fsemu snapshot or a Firebase export.
     ///
-    /// Reads a binary .fsemu snapshot exported from /emulator/v1/export or the Web UI (Firebase
-    /// Java emulator export directories are not supported). Imported databases retain their saved
-    /// edition and concurrency settings regardless of --default-enterprise. Invalid, unreadable,
-    /// or directory paths fail startup with a non-zero exit code before listening.
+    /// Reads a binary .fsemu snapshot exported from /emulator/v1/export or the Web UI, or a folder
+    /// written by `firebase emulators:export` (or its firestore_export folder). Databases of a
+    /// snapshot retain their saved edition and concurrency settings regardless of
+    /// --default-enterprise. Invalid or unreadable paths fail startup with a non-zero exit code
+    /// before listening.
     #[arg(
         long = "import",
         value_name = "PATH",
@@ -122,8 +127,8 @@ struct Args {
 
 fn cli_io_import_error(path: &Path, err: io::Error) -> CliError {
     let suggestion = if err.kind() == io::ErrorKind::IsADirectory || path.is_dir() {
-        "Pass a .fsemu snapshot file exported from /emulator/v1/export or the Web UI, not a \
-         directory (Firebase Java emulator export directories are not supported)."
+        "Pass a .fsemu snapshot file exported from /emulator/v1/export or the Web UI, or a \
+         directory written by `firebase emulators:export`."
     } else if matches!(
         err.kind(),
         io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
@@ -169,24 +174,70 @@ fn cli_snapshot_import_error(path: &Path, err: SnapshotError) -> CliError {
     }
 }
 
+async fn load_startup_data(
+    project: &'static FirestoreProject,
+    path: &Path,
+) -> Result<(), CliError> {
+    let export = FirebaseExport::find(path).map_err(|err| cli_io_import_error(path, err))?;
+    let Some(export) = export else {
+        return load_startup_snapshot(project, path).await;
+    };
+    match &export.firestore {
+        Some(metadata_file) => {
+            let summary = project
+                .import_firestore_export(metadata_file)
+                .await
+                .map_err(|err| cli_export_import_error(path, err))?;
+            log_loaded("Firestore export", path, &summary);
+            // Clients must use the project that the export was made with.
+            for database in &summary.databases {
+                log(format_args!(
+                    "Loaded {} document(s) into {}",
+                    database.document_count, database.name
+                ));
+            }
+        }
+        None => log(format_args!("'{}' has no Firestore data", path.display())),
+    }
+    Ok(())
+}
+
+fn cli_export_import_error(path: &Path, err: FirestoreExportError) -> CliError {
+    CliError {
+        context:    Some(Cow::Owned(format!(
+            "Could not import the Firestore export from '{}'",
+            path.display()
+        ))),
+        source:     Box::new(err),
+        suggestion: Some(
+            "Nothing was imported. Verify that the export is complete, or make a new one with \
+             `firebase emulators:export`.",
+        ),
+    }
+}
+
+fn log(message: fmt::Arguments<'_>) {
+    if enabled!(Level::INFO) {
+        info!("{message}");
+    } else {
+        eprintln!("{message}");
+    }
+}
+
+fn log_loaded(what: &str, path: &Path, summary: &ImportSummary) {
+    log(format_args!(
+        "Loaded {what} from {}: {} database(s), {} document(s)",
+        path.display(),
+        summary.total_databases(),
+        summary.total_documents(),
+    ));
+}
+
 async fn load_startup_snapshot(
     project: &'static FirestoreProject,
     path: &Path,
 ) -> Result<(), CliError> {
     let file = File::open(path).map_err(|err| cli_io_import_error(path, err))?;
-    let metadata = file
-        .metadata()
-        .map_err(|err| cli_io_import_error(path, err))?;
-    if metadata.is_dir() {
-        return Err(cli_io_import_error(
-            path,
-            io::Error::new(
-                io::ErrorKind::IsADirectory,
-                "path is a directory, expected a .fsemu snapshot file",
-            ),
-        ));
-    }
-
     let stream = futures_util::stream::unfold(
         Some((file, vec![0u8; EXPORT_CHUNK_BYTES])),
         |state| async move {
@@ -212,22 +263,7 @@ async fn load_startup_snapshot(
         .await
         .map_err(|err| cli_snapshot_import_error(path, err))?;
 
-    if enabled!(Level::INFO) {
-        info!(
-            "Loaded snapshot from {}: {} database(s), {} document(s)",
-            path.display(),
-            summary.total_databases(),
-            summary.total_documents(),
-        );
-    } else {
-        eprintln!(
-            "Loaded snapshot from {}: {} database(s), {} document(s)",
-            path.display(),
-            summary.total_databases(),
-            summary.total_documents(),
-        );
-    }
-
+    log_loaded("snapshot", path, &summary);
     Ok(())
 }
 
@@ -311,7 +347,7 @@ async fn main() -> Result<(), CliError> {
         load_startup_rules(project, path)?;
     }
     if let Some(ref path) = import_path {
-        load_startup_snapshot(project, path).await?;
+        load_startup_data(project, path).await?;
     }
     let listener = bind(
         host_port,
