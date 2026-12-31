@@ -83,6 +83,7 @@ fn base_command() -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_firestore-emulator"));
     cmd.env("RUST_LOG", "ERROR")
         .env_remove("FIRESTORE_EMULATOR_HOST")
+        .env_remove("FIREBASE_STORAGE_EMULATOR_HOST")
         .env_remove("FIRESTORE_EMULATOR_IMPORT")
         .env_remove("FIRESTORE_EMULATOR_DEFAULT_ENTERPRISE")
         .env_remove("FIRESTORE_EMULATOR_TRANSACTION_IDLE_TIMEOUT_MS")
@@ -839,6 +840,40 @@ async fn cli_import_loads_a_firebase_export() {
         assert_eq!(status, StatusCode::OK, "{order}");
         assert_eq!(order["fields"]["total"]["doubleValue"], 12.5);
     }
+}
+
+#[tokio::test]
+async fn cli_import_loads_storage_data_only_when_storage_is_on() {
+    let export = firebase_export();
+    let folder = export.join("storage_export");
+    let mut cmd = base_command();
+    cmd.arg("--host-port").arg("127.0.0.1:0");
+    cmd.arg("--import").arg(&export);
+    let expected = format!(
+        "Did not load the Storage data in '{}': the Storage emulator is off, use \
+         --storage-host-port to start it",
+        folder.display()
+    );
+    drop(spawn_and_wait_listening(cmd, &expected));
+
+    // The address of Storage is only logged after the one of Firestore, so choose it here.
+    let storage = TcpListener::bind("127.0.0.1:0")
+        .and_then(|listener| listener.local_addr())
+        .unwrap();
+    let mut cmd = base_command();
+    cmd.arg("--host-port").arg("127.0.0.1:0");
+    cmd.arg("--storage-host-port").arg(storage.to_string());
+    cmd.arg("--import").arg(&export);
+    let expected = format!(
+        "Loaded Storage export from {}: 1 object(s)",
+        folder.display()
+    );
+    let _emulator = spawn_and_wait_listening(cmd, &expected);
+    let object = "/storage/v1/b/demo-import.appspot.com/o/users%2Falice%2Fhello.txt";
+    let (status, object) = http_get_json(storage, object).await;
+    assert_eq!(status, StatusCode::OK, "{object}");
+    assert_eq!(object["size"], "13");
+    assert_eq!(object["metadata"]["owner"], "alice");
 }
 
 #[test]

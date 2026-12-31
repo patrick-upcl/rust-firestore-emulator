@@ -1,0 +1,22 @@
+{
+  "name": "users/alice/hello.txt",
+  "bucket": "demo-import.appspot.com",
+  "contentType": "text/plain",
+  "metageneration": 2,
+  "generation": 1700000000123,
+  "storageClass": "STANDARD",
+  "contentDisposition": "inline",
+  "downloadTokens": [
+    "token-1",
+    "token-2"
+  ],
+  "etag": "invented",
+  "customMetadata": {
+    "owner": "alice"
+  },
+  "timeCreated": "2023-11-14T22:13:20.123Z",
+  "updated": "2023-11-14T22:13:21.456Z",
+  "size": 13,
+  "md5Hash": "4iRlj2Gv6cD4PvaMA4s/+w==",
+  "crc32c": "0"
+}

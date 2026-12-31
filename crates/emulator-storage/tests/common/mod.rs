@@ -8,7 +8,7 @@ use axum::{
     http::{HeaderMap, Method, Request, StatusCode},
 };
 use emulator_rules::Value as RulesValue;
-use emulator_storage::{Firestore, FirestoreResult};
+use emulator_storage::{Firestore, FirestoreResult, Objects};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -36,7 +36,7 @@ impl Firestore for Documents {
 
 /// An emulator without rules and without documents.
 pub(crate) fn router() -> Router {
-    emulator_storage::router(Documents::default())
+    emulator_storage::router(Documents::default(), Objects::default())
 }
 
 pub(crate) struct Reply {

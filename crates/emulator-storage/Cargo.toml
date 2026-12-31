@@ -15,7 +15,7 @@ getrandom = { workspace = true }
 md5 = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
-time = { workspace = true, features = ["formatting", "macros"] }
+time = { workspace = true, features = ["formatting", "macros", "parsing"] }
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
 tokio-stream = { workspace = true }
 tower-http = { workspace = true, features = ["cors", "trace"] }

@@ -8,7 +8,7 @@ use time::{OffsetDateTime, macros::format_description};
 use crate::error::{Error, Result};
 
 /// The content headers a client may set, by their JSON name.
-const CONTENT_FIELDS: [&str; 5] = [
+pub(crate) const CONTENT_FIELDS: [&str; 5] = [
     "cacheControl",
     "contentDisposition",
     "contentEncoding",
@@ -17,7 +17,7 @@ const CONTENT_FIELDS: [&str; 5] = [
 ];
 
 /// What a client may also set in Cloud Storage. Ignoring it would hide that it has no effect.
-const NOT_IMPLEMENTED: [&str; 7] = [
+pub(crate) const NOT_IMPLEMENTED: [&str; 7] = [
     "acl",
     "contexts",
     "customTime",
@@ -26,6 +26,9 @@ const NOT_IMPLEMENTED: [&str; 7] = [
     "storageClass",
     "temporaryHold",
 ];
+
+/// The custom metadata in which server SDKs choose download tokens, separated by commas.
+pub(crate) const TOKENS_KEY: &str = "firebaseStorageDownloadTokens";
 
 /// Limit for the metadata of one object, in bytes.
 pub(crate) const MAX_METADATA: usize = 64 * 1024;
@@ -56,10 +59,11 @@ impl UserMetadata {
             None => {}
             Some(Value::Null) => self.custom.clear(),
             Some(Value::Object(custom)) => {
-                // Server SDKs choose a download token this way; here every upload gets its own.
-                let token = "firebaseStorageDownloadTokens";
-                if custom.get(token).is_some_and(|value| !value.is_null()) {
-                    return Err(Error::not_implemented(format!("the metadata '{token}'")));
+                // Every upload gets a token of its own.
+                if custom.get(TOKENS_KEY).is_some_and(|value| !value.is_null()) {
+                    return Err(Error::not_implemented(format!(
+                        "the metadata '{TOKENS_KEY}'"
+                    )));
                 }
                 for (key, value) in custom {
                     patch_entry(&mut self.custom, key.clone(), value)?;
@@ -100,7 +104,8 @@ pub(crate) struct Object {
     pub(crate) metageneration: i64,
     pub(crate) time_created: OffsetDateTime,
     pub(crate) updated: OffsetDateTime,
-    pub(crate) download_token: String,
+    /// Separated by commas. Only imported objects can have several.
+    pub(crate) download_tokens: String,
 }
 
 impl Object {
@@ -112,7 +117,7 @@ impl Object {
         let mut json = json!({
             "bucket": self.bucket,
             "crc32c": self.crc32c,
-            "downloadTokens": self.download_token,
+            "downloadTokens": self.download_tokens,
             "etag": self.etag(),
             "generation": self.generation.to_string(),
             "md5Hash": self.md5_hash,

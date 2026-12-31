@@ -16,6 +16,8 @@ const FIRESTORE_SUFFIX: &str = ".overall_export_metadata";
 pub(crate) struct FirebaseExport {
     /// The `*.overall_export_metadata` file.
     pub(crate) firestore: Option<PathBuf>,
+    /// The `storage_export` folder.
+    pub(crate) storage:   Option<PathBuf>,
 }
 
 impl FirebaseExport {
@@ -28,6 +30,7 @@ impl FirebaseExport {
         if !fs::metadata(path)?.is_dir() {
             return Ok(is_firestore(path.file_name()).then(|| Self {
                 firestore: Some(path.to_owned()),
+                storage:   None,
             }));
         }
 
@@ -37,6 +40,7 @@ impl FirebaseExport {
                 .map_err(|err| invalid(format!("{METADATA_FILE}: {err}")))?;
             return Ok(Some(Self {
                 firestore: part(path, &metadata, "firestore", "metadata_file")?,
+                storage:   part(path, &metadata, "storage", "path")?,
             }));
         }
 
@@ -54,6 +58,7 @@ impl FirebaseExport {
             )),
             1 => Ok(Some(Self {
                 firestore: files.pop(),
+                storage:   None,
             })),
             _ => Err(invalid(format!(
                 "the directory has more than one *{FIRESTORE_SUFFIX} file"

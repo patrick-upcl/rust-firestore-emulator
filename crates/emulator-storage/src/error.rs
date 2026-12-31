@@ -9,8 +9,8 @@ pub(crate) type Result<T, E = Error> = std::result::Result<T, E>;
 
 #[derive(Debug)]
 pub(crate) struct Error {
-    status:  StatusCode,
-    message: String,
+    status: StatusCode,
+    pub(crate) message: String,
 }
 
 impl Error {

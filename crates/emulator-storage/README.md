@@ -54,9 +54,14 @@ Server SDKs find the emulator through `STORAGE_EMULATOR_HOST=http://127.0.0.1:91
 
 A bucket exists as soon as it is named, and is empty until something is uploaded.
 
+## Import
+`--import` also loads the `storage_export` folder of a `firebase emulators:export` folder, with the metadata, the versions and all download tokens of every object, so stored download URLs stay valid. An object without a download token gets one. The size and the MD5 hash of every object are checked: a damaged or missing file and an unknown metadata field stop the start with an error that names the file. Git can cause this when it changes the line endings of text files (`* -text` in `.gitattributes` prevents it). A data file without a metadata file has no name and is not loaded, and the log says so.
+
+There is no export. Objects are kept in memory, so an import needs about as much memory as the objects are large.
+
 ## Not Supported
 - From the JSON API: requests about buckets, copying and moving, composing, access control, preconditions (`ifGenerationMatch`), older versions, signed URLs, batches, and choosing the download token.
-- App Check, persistence, object versioning, and uploads without `X-Goog-Upload-Protocol`.
+- App Check, saving data to disk, object versioning, and uploads without `X-Goog-Upload-Protocol`.
 - Object names with an empty path segment (`a//b`, `a/`) are refused. Cloud Storage for Firebase [does not support them](https://firebase.google.com/docs/reference/js/storage#listall_5672645) either.
 
 ## Limits

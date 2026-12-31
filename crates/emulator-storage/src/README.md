@@ -1,10 +1,11 @@
 # emulator-storage (`src`)
 
 ## Overview
-`lib.rs` has the routes and the resumable upload commands, `upload.rs` receives and parses request bodies, `json_api.rs` translates the JSON API of server SDKs to the handlers of `lib.rs`, `rules.rs` turns requests into rule evaluations, `object.rs` holds the metadata of one object, and `store.rs` the buckets.
+`lib.rs` has the routes and the resumable upload commands, `upload.rs` receives and parses request bodies, `json_api.rs` translates the JSON API of server SDKs to the handlers of `lib.rs`, `rules.rs` turns requests into rule evaluations, `import.rs` reads exports of the Firebase CLI, `object.rs` holds the metadata of one object, and `store.rs` the buckets.
 
 ## Interface
-- `[lib.rs:router]` — `pub fn router(firestore: impl Firestore) -> Router`: the service, with its own empty set of buckets and without rules.
+- `[lib.rs:router]` — `pub fn router(firestore: impl Firestore, objects: Objects) -> Router`: the service, with its own set of buckets that holds `objects`, and without rules.
+- `[import.rs:import]` — `pub fn import(folder: &Path) -> io::Result<Objects>`: reads a `storage_export` folder. `Objects::default()` is no objects.
 - `[rules.rs:Firestore]` — the trait through which rules read documents, so that this crate does not depend on `emulator-database`. The root crate implements it.
 
 ## Invariants
@@ -19,7 +20,7 @@
 - Locks are never held across an `.await`.
 
 ## Side Effects
-- Keeps all data in memory, and logs with `tracing`. Nothing else.
+- `import` reads files. Everything else keeps all data in memory, and logs with `tracing`.
 
 ## Verification
 - Run: `cargo nextest run -p emulator-storage`

@@ -26,6 +26,7 @@ impl Store {
     }
 
     pub(crate) fn insert(&mut self, object: Object) {
+        self.last_generation = self.last_generation.max(object.generation);
         self.buckets
             .entry(object.bucket.clone())
             .or_default()
@@ -44,7 +45,7 @@ impl Store {
     /// Generations look like microseconds since 1970, and never repeat.
     pub(crate) fn next_generation(&mut self, now: OffsetDateTime) -> i64 {
         let now = i64::try_from(now.unix_timestamp_nanos() / 1000).unwrap_or(0);
-        self.last_generation = now.max(self.last_generation + 1);
+        self.last_generation = now.max(self.last_generation.saturating_add(1));
         self.last_generation
     }
 

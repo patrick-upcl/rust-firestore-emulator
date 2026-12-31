@@ -19,6 +19,7 @@ use emulator_database::{
     FirestoreConfig, FirestoreExportError, FirestoreProject,
     snapshot::{EXPORT_CHUNK_BYTES, ImportSummary, SnapshotError},
 };
+use emulator_storage::Objects;
 use emulator_tracing::DefaultTracing;
 use firestore_emulator::{run, run_storage};
 use tokio::net::TcpListener;
@@ -106,7 +107,8 @@ struct Args {
     /// Optional path to data to load before listening: a .fsemu snapshot or a Firebase export.
     ///
     /// Reads a binary .fsemu snapshot exported from /emulator/v1/export or the Web UI, or a folder
-    /// written by `firebase emulators:export` (or its firestore_export folder). Databases of a
+    /// written by `firebase emulators:export` (or its firestore_export folder). Storage objects of
+    /// an export are loaded when --storage-host-port is set. Databases of a
     /// snapshot retain their saved edition and concurrency settings regardless of
     /// --default-enterprise. Invalid or unreadable paths fail startup with a non-zero exit code
     /// before listening.
@@ -174,13 +176,17 @@ fn cli_snapshot_import_error(path: &Path, err: SnapshotError) -> CliError {
     }
 }
 
+/// Loads everything into `project`, except for the objects of the Storage emulator, which it
+/// returns.
 async fn load_startup_data(
     project: &'static FirestoreProject,
     path: &Path,
-) -> Result<(), CliError> {
+    storage_is_on: bool,
+) -> Result<Objects, CliError> {
     let export = FirebaseExport::find(path).map_err(|err| cli_io_import_error(path, err))?;
     let Some(export) = export else {
-        return load_startup_snapshot(project, path).await;
+        load_startup_snapshot(project, path).await?;
+        return Ok(Objects::default());
     };
     match &export.firestore {
         Some(metadata_file) => {
@@ -199,7 +205,41 @@ async fn load_startup_data(
         }
         None => log(format_args!("'{}' has no Firestore data", path.display())),
     }
-    Ok(())
+    match &export.storage {
+        Some(folder) if storage_is_on => load_startup_objects(folder),
+        Some(folder) => {
+            log(format_args!(
+                "Did not load the Storage data in '{}': the Storage emulator is off, use \
+                 --storage-host-port to start it",
+                folder.display()
+            ));
+            Ok(Objects::default())
+        }
+        None => Ok(Objects::default()),
+    }
+}
+
+fn load_startup_objects(folder: &Path) -> Result<Objects, CliError> {
+    let objects = emulator_storage::import(folder).map_err(|err| CliError {
+        context:    Some(Cow::Borrowed("Could not import the Storage export")),
+        source:     Box::new(err),
+        suggestion: Some(
+            "Verify that the export is complete, or make a new one with `firebase \
+             emulators:export`.",
+        ),
+    })?;
+    log(format_args!(
+        "Loaded Storage export from {}: {} object(s)",
+        folder.display(),
+        objects.count()
+    ));
+    for blob in objects.blobs_without_metadata() {
+        log(format_args!(
+            "Did not load '{}': the export has no metadata for it",
+            blob.display()
+        ));
+    }
+    Ok(objects)
 }
 
 fn cli_export_import_error(path: &Path, err: FirestoreExportError) -> CliError {
@@ -346,9 +386,10 @@ async fn main() -> Result<(), CliError> {
     if let Some(path) = &rules_path {
         load_startup_rules(project, path)?;
     }
-    if let Some(ref path) = import_path {
-        load_startup_data(project, path).await?;
-    }
+    let objects = match &import_path {
+        Some(path) => load_startup_data(project, path, storage_host_port.is_some()).await?,
+        None => Objects::default(),
+    };
     let listener = bind(
         host_port,
         "Use \"--host-port 127.0.0.1:0\" to listen to a random port on localhost.",
@@ -369,7 +410,7 @@ async fn main() -> Result<(), CliError> {
     let storage_shutdown = shutdown_signal()?;
     let storage = async {
         match storage_listener {
-            Some(listener) => run_storage(project, listener, storage_shutdown).await,
+            Some(listener) => run_storage(project, objects, listener, storage_shutdown).await,
             None => Ok(()),
         }
     };

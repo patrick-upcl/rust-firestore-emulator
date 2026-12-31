@@ -38,12 +38,14 @@ use crate::{
 };
 
 mod error;
+mod import;
 mod json_api;
 mod object;
 mod rules;
 mod store;
 mod upload;
 
+pub use import::{Objects, import};
 pub use rules::{Firestore, FirestoreResult};
 
 const UPLOAD_COMMAND: HeaderName = HeaderName::from_static("x-goog-upload-command");
@@ -71,13 +73,13 @@ struct Emulator {
 
 type Shared = State<Arc<Emulator>>;
 
-/// Builds the HTTP service, with its own empty set of buckets and without rules. Rules read other
-/// documents from `firestore`.
-pub fn router(firestore: impl Firestore) -> Router {
+/// Builds the HTTP service, with its own set of buckets that holds `objects`, and without rules.
+/// Rules read other documents from `firestore`.
+pub fn router(firestore: impl Firestore, objects: Objects) -> Router {
     let emulator = Arc::new(Emulator {
         firestore: Box::new(firestore),
         rules:     Mutex::default(),
-        store:     Mutex::default(),
+        store:     Mutex::new(objects.store),
         sessions:  Mutex::default(),
         pending:   Arc::new(Semaphore::new(MAX_PENDING)),
     });
@@ -188,7 +190,8 @@ async fn get_object(
     let has_token = media
         && object
             .as_ref()
-            .is_some_and(|object| params.get("token") == Some(&object.download_token));
+            .zip(params.get("token"))
+            .is_some_and(|(object, token)| object.download_tokens.split(',').any(|t| t == token));
     if !has_token {
         let operation = Operation {
             method: Method::Get,
@@ -527,7 +530,7 @@ impl Emulator {
             metageneration: 1,
             time_created: now,
             updated: now,
-            download_token: random_token()?,
+            download_tokens: random_token()?,
         };
         let params = HashMap::from([("name".to_owned(), object.name.clone())]);
         self.change(

@@ -3,6 +3,7 @@
 use std::{future::Future, io, sync::Arc, time::Duration};
 
 use emulator_database::FirestoreProject;
+use emulator_storage::Objects;
 use emulator_tracing::Tracing;
 use http::header::CONTENT_TYPE;
 use hyper::body::Incoming;
@@ -88,13 +89,16 @@ pub async fn run_with_shutdown_grace(
 }
 
 /// Runs the Cloud Storage for Firebase emulator on its own `listener` until `shutdown` resolves.
-/// Its rules can read the documents of `project`.
+/// It
+/// starts with `objects`, and its rules can read the documents of `project`.
 pub async fn run_storage(
     project: &'static FirestoreProject,
+    objects: Objects,
     listener: TcpListener,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<()> {
-    let service = TowerToHyperService::new(emulator_storage::router(ProjectDocuments(project)));
+    let service =
+        TowerToHyperService::new(emulator_storage::router(ProjectDocuments(project), objects));
     serve(
         "Storage",
         service,

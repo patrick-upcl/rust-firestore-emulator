@@ -350,7 +350,7 @@ async fn rules_read_firestore_in_the_project_of_the_token() {
         "demo/databases/(default)/documents/users/alice".to_owned(),
         member,
     )]);
-    let router = emulator_storage::router(Documents(documents));
+    let router = emulator_storage::router(Documents(documents), Default::default());
     load(
         &router,
         "function user() {
